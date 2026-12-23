@@ -1,6 +1,8 @@
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuInfo {
@@ -9,10 +11,10 @@ pub struct GpuInfo {
     pub tdp_watts: Option<u32>,
 }
 
-/// GPU energy tracker — samples power and accumulates energy.
+/// Samples GPU power and integrates it over time.
 pub struct GpuTracker {
     source: GpuSource,
-    samples: Vec<f64>, // milliwatts
+    samples: Vec<(Instant, f64)>, // milliwatts
 }
 
 enum GpuSource {
@@ -26,14 +28,17 @@ enum GpuSource {
 }
 
 impl GpuTracker {
-    pub fn new() -> Option<Self> {
-        if let Some(tracker) = Self::try_nvidia() {
-            return Some(tracker);
-        }
-        if let Some(tracker) = Self::try_amd() {
-            return Some(tracker);
-        }
-        None
+    /// Returns `None` if there is no GPU whose power can be read.
+    pub fn new(sysfs: &Path) -> Option<Self> {
+        let mut tracker = Self::try_nvidia().or_else(|| Self::try_amd(sysfs))?;
+        tracker.sample().ok()?;
+        Some(tracker)
+    }
+
+    /// Start a new measurement.
+    pub fn reset(&mut self) -> Result<()> {
+        self.samples.clear();
+        self.sample()
     }
 
     fn try_nvidia() -> Option<Self> {
@@ -51,8 +56,8 @@ impl GpuTracker {
         })
     }
 
-    fn try_amd() -> Option<Self> {
-        let paths = find_amd_hwmon_power_paths();
+    fn try_amd(sysfs: &Path) -> Option<Self> {
+        let paths = find_amd_hwmon_power_paths(sysfs);
         if paths.is_empty() {
             return None;
         }
@@ -62,55 +67,42 @@ impl GpuTracker {
         })
     }
 
-    /// Sample current GPU power draw in milliwatts and store it.
-    pub fn sample(&mut self) -> Result<(), String> {
-        let mw = match &self.source {
+    /// Record the current power draw, summed over all GPUs.
+    pub fn sample(&mut self) -> Result<()> {
+        let mut total_mw = 0.0;
+        match &self.source {
             GpuSource::Nvidia { nvml, device_count } => {
-                let mut total = 0u32;
                 for i in 0..*device_count {
-                    let device = nvml.device_by_index(i).map_err(|e| e.to_string())?;
-                    total += device.power_usage().map_err(|e| e.to_string())?;
+                    total_mw += nvml.device_by_index(i)?.power_usage()? as f64;
                 }
-                total as f64
             }
             GpuSource::Amd { hwmon_paths } => {
-                let mut total = 0.0f64;
                 for path in hwmon_paths {
-                    if let Ok(val) = fs::read_to_string(path) {
-                        if let Ok(uw) = val.trim().parse::<f64>() {
-                            total += uw / 1000.0; // microwatts -> milliwatts
-                        }
-                    }
+                    let uw: f64 = fs::read_to_string(path)?.trim().parse()?;
+                    total_mw += uw / 1000.0;
                 }
-                total
             }
-        };
-        self.samples.push(mw);
+        }
+        self.samples.push((Instant::now(), total_mw));
         Ok(())
     }
 
-    /// Compute total energy in joules from accumulated samples.
-    /// Assumes ~100ms between samples (matching runner poll interval).
-    pub fn total_joules(&self, poll_interval_ms: f64) -> Option<f64> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        let avg_mw: f64 = self.samples.iter().sum::<f64>() / self.samples.len() as f64;
-        let total_ms = self.samples.len() as f64 * poll_interval_ms;
-        Some(avg_mw * total_ms / 1_000_000.0)
-    }
-
-    /// Average power in watts over all samples.
-    pub fn avg_watts(&self) -> Option<f64> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        Some(self.samples.iter().sum::<f64>() / self.samples.len() as f64 / 1000.0)
+    /// Energy in joules between the first and the last sample.
+    pub fn total_joules(&self) -> f64 {
+        integrate_joules(&self.samples)
     }
 }
 
+/// Trapezoidal integration, so uneven gaps between samples are weighted correctly.
+fn integrate_joules(samples: &[(Instant, f64)]) -> f64 {
+    samples
+        .windows(2)
+        .map(|w| (w[0].1 + w[1].1) / 2.0 / 1000.0 * (w[1].0 - w[0].0).as_secs_f64())
+        .sum()
+}
+
 /// Detect available GPUs and return their info.
-pub fn detect_gpus() -> Vec<GpuInfo> {
+pub fn detect_gpus(sysfs: &Path) -> Vec<GpuInfo> {
     let mut gpus = Vec::new();
 
     if let Ok(nvml) = nvml_wrapper::Nvml::init() {
@@ -131,7 +123,7 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
     }
 
     if gpus.is_empty() {
-        let hwmon_paths = find_amd_hwmon_power_paths();
+        let hwmon_paths = find_amd_hwmon_power_paths(sysfs);
         if !hwmon_paths.is_empty() {
             gpus.push(GpuInfo {
                 index: 0,
@@ -144,8 +136,8 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
     gpus
 }
 
-fn find_amd_hwmon_power_paths() -> Vec<String> {
-    let drm = Path::new("/sys/class/drm");
+fn find_amd_hwmon_power_paths(sysfs: &Path) -> Vec<String> {
+    let drm = sysfs.join("class/drm");
     let mut paths = Vec::new();
 
     if let Ok(entries) = fs::read_dir(drm) {
@@ -159,8 +151,12 @@ fn find_amd_hwmon_power_paths() -> Vec<String> {
             let hwmon_dir = entry.path().join("device/hwmon");
             if let Ok(hwmon_entries) = fs::read_dir(&hwmon_dir) {
                 for hwmon in hwmon_entries.filter_map(|e| e.ok()) {
-                    let power = hwmon.path().join("power1_average");
-                    if power.exists() {
+                    // Some amdgpu devices provide only one of the two.
+                    let power = ["power1_average", "power1_input"]
+                        .iter()
+                        .map(|f| hwmon.path().join(f))
+                        .find(|p| p.exists());
+                    if let Some(power) = power {
                         // Verify it's AMD (vendor check)
                         let vendor_path = entry.path().join("device/vendor");
                         let is_amd = fs::read_to_string(&vendor_path)
@@ -176,4 +172,25 @@ fn find_amd_hwmon_power_paths() -> Vec<String> {
     }
     paths.sort();
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_integration_weights_uneven_gaps() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        // 10 W for 100 ms, then 30 W for 900 ms, joined by an instant step.
+        let samples = [
+            (at(0), 10_000.0),
+            (at(100), 10_000.0),
+            (at(100), 30_000.0),
+            (at(1000), 30_000.0),
+        ];
+        assert!((integrate_joules(&samples) - 28.0).abs() < 1e-9);
+        assert_eq!(integrate_joules(&samples[..1]), 0.0);
+    }
 }

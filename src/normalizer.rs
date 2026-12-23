@@ -1,29 +1,10 @@
-use std::fs;
-
 /// Energy Efficiency Score: dimensionless, cross-machine comparable within CPU vendor.
-/// EES = measured_joules / (cpu_tdp_watts * duration_s)
+/// EES = cpu_package_joules / (cpu_tdp_watts * duration_s)
 pub fn compute_ees(joules: f64, tdp_watts: f64, duration_s: f64) -> Option<f64> {
     if tdp_watts <= 0.0 || duration_s <= 0.0 || joules < 0.0 {
         return None;
     }
     Some(joules / (tdp_watts * duration_s))
-}
-
-/// Detect CPU TDP in watts from sysfs powercap.
-pub fn detect_tdp_watts() -> Option<f64> {
-    let paths = [
-        "/sys/devices/virtual/powercap/intel-rapl/intel-rapl:0/constraint_0_power_limit_uw",
-        "/sys/class/powercap/intel-rapl/intel-rapl:0/constraint_0_power_limit_uw",
-    ];
-
-    for path in paths {
-        if let Ok(val) = fs::read_to_string(path) {
-            if let Ok(uw) = val.trim().parse::<f64>() {
-                return Some(uw / 1_000_000.0);
-            }
-        }
-    }
-    None
 }
 
 /// Compute median of a sorted slice.

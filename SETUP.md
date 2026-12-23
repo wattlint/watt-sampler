@@ -24,33 +24,23 @@ docker run --rm -v $(pwd):/app -w /app rust:latest cargo build --release
 # Run tests
 docker run --rm -v $(pwd):/app -w /app rust:latest cargo test
 
-# Test CLI (no RAPL in Docker — energy will be null)
-docker run --rm -v $(pwd):/app -w /app rust:latest \
-  ./target/release/watt-sampler run --domains pkg -- echo hello
+# There are no energy counters in Docker on macOS. The tests use simulated ones.
 ```
 
 ## RAPL permissions
 
-Check your current setting:
+Since Linux 5.10 the counters are readable only by root, because precise energy readings can leak
+secrets from other processes (CVE-2020-8694). `perf_event_paranoid` does not affect them. Either run
+`watt-sampler` as root, or on a machine you do not share with untrusted users allow reading them
+until the next reboot:
 
 ```bash
-cat /proc/sys/kernel/perf_event_paranoid
-```
-
-| Value | Can use RAPL? |
-|-------|--------------|
-| ≤ 2   | Yes, as current user |
-| 3     | Root required |
-
-To lower temporarily: `sudo sh -c 'echo 2 > /proc/sys/kernel/perf_event_paranoid'`
-
-To lower permanently, add to `/etc/sysctl.conf`:
-```
-kernel.perf_event_paranoid = 2
+sudo chmod a+r /sys/class/powercap/intel-rapl:*/energy_uj
+watt-sampler check-hardware
 ```
 
 ## GPU support
 
 NVIDIA GPUs require the NVML library (`libnvidia-ml.so`) which is installed with the NVIDIA driver. No additional install needed.
 
-AMD GPU power is read from `/sys/class/drm/card*/device/hwmon/hwmon*/power1_average`.
+AMD GPU power is read from `/sys/class/drm/card*/device/hwmon/hwmon*/power1_average` (or `power1_input`).

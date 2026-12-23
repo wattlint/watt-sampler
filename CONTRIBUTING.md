@@ -9,7 +9,7 @@
 
 ## Testing on Linux
 
-This tool requires Linux with RAPL support. On macOS, use Docker:
+The tests run on any Linux machine: `tests/cli.rs` runs the binary with the hidden `--sysfs-root` option against simulated counters that advance at a known power. On macOS, use Docker:
 
 ```bash
 docker run --rm -v $(pwd):/app -w /app rust:latest cargo build

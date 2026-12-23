@@ -1,16 +1,23 @@
 use crate::gpu::{GpuInfo, GpuTracker};
 use crate::normalizer;
-use crate::rapl::RaplReader;
-use nix::sched::{sched_setaffinity, CpuSet};
+use crate::rapl::{DomainReader, Rapl, DOMAINS};
+use anyhow::{bail, Context, Result};
+use nix::sched::{sched_getaffinity, sched_setaffinity, CpuSet};
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The kernel refreshes RAPL counters about once per millisecond, so shorter runs carry an error
+/// of more than about 1%.
+const MIN_RELIABLE_DURATION_S: f64 = 0.1;
+
+const MAX_NOISE_PCT: f64 = 15.0;
 
 // ── Output Types ──────────────────────────────────────────────
 
@@ -83,23 +90,53 @@ pub struct RunConfig {
     pub warmup: u32,
     pub domains: Vec<String>,
     pub no_affinity: bool,
-    pub force: bool,
+    pub sysfs: PathBuf,
 }
 
 // ── Entry Point ───────────────────────────────────────────────
 
-pub fn run(command: &[String], config: &RunConfig) -> anyhow::Result<RunResult> {
-    let available = crate::rapl::available_domains(&config.domains);
-    let gpu_requested = config.domains.iter().any(|d| d == "gpu");
-    let host = build_host_info(&available, gpu_requested);
+pub fn run(command: &[String], config: &RunConfig) -> Result<RunResult> {
+    for d in &config.domains {
+        if d != "gpu" && !DOMAINS.contains(&d.as_str()) {
+            bail!("unknown domain '{d}' (expected pkg, pp0, dram, psys or gpu)");
+        }
+    }
+    let requested = |name: &str| config.domains.iter().any(|d| d == name);
 
-    let total_iters = config.warmup + config.iterations;
-    let mut measurements = Vec::with_capacity(config.iterations as usize);
+    let rapl = Rapl::discover(&config.sysfs);
+    let mut meter = Meter {
+        readers: rapl
+            .domains()
+            .into_iter()
+            .filter(|d| requested(d))
+            .map(|d| DomainReader::new(d, &rapl))
+            .collect::<Result<_>>()?,
+        gpu: if requested("gpu") {
+            GpuTracker::new(&config.sysfs)
+        } else {
+            None
+        },
+    };
+    let measured = meter.domains();
+    if measured.is_empty() {
+        bail!(
+            "no energy counters available for '{}'. Virtual machines, including GitHub-hosted \
+             runners, usually do not expose them; run on a physical Linux machine",
+            config.domains.join(",")
+        );
+    }
+
     let mut warnings = Vec::new();
-
-    if let Ok(gov) =
-        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-    {
+    for d in DOMAINS {
+        if requested(d) && !measured.iter().any(|m| m == d) {
+            warnings.push(format!("Domain '{d}' is not available on this machine"));
+        }
+    }
+    if let Ok(gov) = std::fs::read_to_string(
+        config
+            .sysfs
+            .join("devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+    ) {
         if gov.trim() != "performance" {
             warnings.push(format!(
                 "CPU governor is '{}', expected 'performance'",
@@ -108,21 +145,19 @@ pub fn run(command: &[String], config: &RunConfig) -> anyhow::Result<RunResult> 
         }
     }
 
-    for i in 0..total_iters {
-        let mut m = run_single(command, &available, gpu_requested, config)?;
-        m.iteration = i.saturating_sub(config.warmup) + 1;
-
+    let host = build_host_info(&rapl, &meter, config);
+    let mut measurements = Vec::with_capacity(config.iterations as usize);
+    for i in 0..config.warmup + config.iterations {
+        let m = run_single(command, &mut meter, config)?;
         if i >= config.warmup {
-            if let (Some(w), Some(tdp)) = (m.power.pkg_avg_watts, host.cpu_tdp_watts) {
-                if w > tdp * 0.95 {
-                    warnings.push("Thermal throttling likely (avg power > 95% TDP)".into());
-                }
-            }
-            measurements.push(m);
+            measurements.push(Measurement {
+                iteration: i - config.warmup + 1,
+                ..m
+            });
         }
     }
 
-    let summary = build_summary(&measurements, &host, &warnings, config.force);
+    let summary = build_summary(&measurements, &host, warnings);
 
     Ok(RunResult {
         schema_version: "1".into(),
@@ -132,261 +167,237 @@ pub fn run(command: &[String], config: &RunConfig) -> anyhow::Result<RunResult> 
             command: command.join(" "),
             iterations_requested: config.iterations,
             warmup_iters: config.warmup,
-            domains_measured: config.domains.clone(),
+            domains_measured: measured,
         },
         measurements,
         summary,
     })
 }
 
+// ── Meter ─────────────────────────────────────────────────────
+
+struct Meter {
+    readers: Vec<DomainReader>,
+    gpu: Option<GpuTracker>,
+}
+
+impl Meter {
+    fn domains(&self) -> Vec<String> {
+        let gpu = self.gpu.iter().map(|_| "gpu");
+        self.readers
+            .iter()
+            .map(|r| r.domain)
+            .chain(gpu)
+            .map(String::from)
+            .collect()
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.reset()?;
+        }
+        self.readers.iter_mut().try_for_each(|r| r.reset())
+    }
+
+    fn update(&mut self) -> Result<()> {
+        self.readers.iter_mut().try_for_each(|r| r.update())?;
+        self.gpu.as_mut().map_or(Ok(()), |gpu| gpu.sample())
+    }
+
+    fn energy(&self) -> Energy {
+        let rapl = |domain: &str| {
+            let reader = self.readers.iter().find(|r| r.domain == domain)?;
+            Some(reader.total_joules())
+        };
+        let mut energy = Energy {
+            pkg_joules: rapl("pkg"),
+            pp0_joules: rapl("pp0"),
+            dram_joules: rapl("dram"),
+            psys_joules: rapl("psys"),
+            gpu_joules: self.gpu.as_ref().map(|g| g.total_joules()),
+            total_joules: 0.0,
+        };
+        energy.total_joules = total_joules(&energy);
+        energy
+    }
+}
+
+/// Add up the domains without counting any energy twice: pp0 is part of pkg, and psys covers
+/// the whole platform including pkg and dram.
+fn total_joules(e: &Energy) -> f64 {
+    let cpu_and_memory = match e.pkg_joules.or(e.pp0_joules) {
+        Some(cpu) => cpu + e.dram_joules.unwrap_or(0.0),
+        None => e.psys_joules.or(e.dram_joules).unwrap_or(0.0),
+    };
+    cpu_and_memory + e.gpu_joules.unwrap_or(0.0)
+}
+
 // ── Single Iteration ──────────────────────────────────────────
 
-fn run_single(
-    command: &[String],
-    available: &[String],
-    gpu_requested: bool,
-    config: &RunConfig,
-) -> anyhow::Result<Measurement> {
-    let mut rapl_readers: Vec<(String, RaplReader)> = available
-        .iter()
-        .filter_map(|d| RaplReader::new(d).ok().map(|r| (d.clone(), r)))
-        .collect();
-
-    let mut gpu_tracker = if gpu_requested {
-        GpuTracker::new()
-    } else {
-        None
-    };
-
-    for (_, reader) in &mut rapl_readers {
-        let _ = reader.update();
-    }
-
+fn run_single(command: &[String], meter: &mut Meter, config: &RunConfig) -> Result<Measurement> {
+    meter.reset()?;
     let start = Instant::now();
-    let child = Command::new(&command[0])
-        .args(&command[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    let mut child = spawn(command, !config.no_affinity)?;
 
-    let child_pid = child.id();
-    if !config.no_affinity {
-        pin_cpu(child_pid);
-    }
-
-    let child_done = Arc::new(AtomicBool::new(false));
-    let rapl_done = child_done.clone();
-    let gpu_done = child_done.clone();
-
-    let rapl_handle = thread::spawn(move || {
-        while !rapl_done.load(Ordering::Relaxed) {
-            for (_, reader) in &mut rapl_readers {
-                let _ = reader.update();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let (status, duration) = thread::scope(|scope| -> Result<_> {
+        let meter = &mut *meter;
+        // Polling catches counter wraps. The update after the loop covers the time since the
+        // last poll.
+        let poller = scope.spawn(move || {
+            while stopped.recv_timeout(POLL_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+                meter.update()?;
             }
-            thread::sleep(POLL_INTERVAL);
-        }
-        rapl_readers
-    });
+            meter.update()
+        });
+        let status = child.wait();
+        let duration = start.elapsed().as_secs_f64();
+        drop(stop);
+        poller.join().expect("polling thread panicked")?;
+        Ok((status?, duration))
+    })?;
 
-    let gpu_handle = thread::spawn(move || {
-        while !gpu_done.load(Ordering::Relaxed) {
-            if let Some(ref mut t) = gpu_tracker {
-                let _ = t.sample();
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-        gpu_tracker
-    });
-
-    let mut child = child;
-
-    // Drain child stdout to stderr so output is visible but JSON stays clean on stdout
-    let drain = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut err = std::io::stderr();
-            let _ = std::io::copy(&mut std::io::BufReader::new(out), &mut err);
-        })
-    });
-
-    child.wait()?;
-    if let Some(t) = drain {
-        let _ = t.join();
-    }
-    child_done.store(true, Ordering::Relaxed);
-
-    let duration = start.elapsed().as_secs_f64();
-    let rapl_readers = rapl_handle.join().unwrap_or_default();
-    let gpu_tracker = gpu_handle.join().unwrap_or(None);
-
-    let mut pkg_j = None;
-    let mut pp0_j = None;
-    let mut dram_j = None;
-    let mut psys_j = None;
-
-    for (name, reader) in &rapl_readers {
-        let j = reader.total_joules();
-        match name.as_str() {
-            "pkg" => pkg_j = Some(j),
-            "pp0" => pp0_j = Some(j),
-            "dram" => dram_j = Some(j),
-            "psys" => psys_j = Some(j),
-            _ => {}
-        }
+    if !status.success() {
+        bail!("benchmark command failed ({status}), so its energy was not recorded");
     }
 
-    let poll_interval_ms = POLL_INTERVAL.as_secs_f64() * 1000.0;
-    let gpu_j = gpu_tracker
-        .as_ref()
-        .and_then(|t| t.total_joules(poll_interval_ms));
-    let total_j = pkg_j.unwrap_or(0.0) + gpu_j.unwrap_or(0.0);
-    let pkg_avg = if duration > 0.0 {
-        pkg_j.map(|j| j / duration)
-    } else {
-        None
-    };
-    let gpu_avg = gpu_tracker.as_ref().and_then(|t| t.avg_watts());
-
+    let energy = meter.energy();
     Ok(Measurement {
         iteration: 0,
         duration_s: duration,
-        energy: Energy {
-            pkg_joules: pkg_j,
-            pp0_joules: pp0_j,
-            dram_joules: dram_j,
-            psys_joules: psys_j,
-            gpu_joules: gpu_j,
-            total_joules: total_j,
-        },
         power: Power {
-            pkg_avg_watts: pkg_avg,
-            gpu_avg_watts: gpu_avg,
+            pkg_avg_watts: energy.pkg_joules.map(|j| j / duration),
+            gpu_avg_watts: energy.gpu_joules.map(|j| j / duration),
         },
+        energy,
     })
 }
 
-// ── CPU Affinity ──────────────────────────────────────────────
-
-fn pin_cpu(pid: u32) {
-    let num_cpus = num_cpus();
-    let target = if num_cpus > 2 { num_cpus / 2 } else { 0 };
-
-    let mut set = CpuSet::new();
-    if set.set(target).is_ok() {
-        let _ = sched_setaffinity(Pid::from_raw(pid as i32), &set);
+/// Start the benchmark with its stdout sent to our stderr, which keeps our stdout clean for JSON.
+fn spawn(command: &[String], pin: bool) -> Result<Child> {
+    // The child inherits this thread's affinity, so it is pinned from its first instruction.
+    let original = if pin { pin_to_one_cpu() } else { None };
+    let child = Command::new(&command[0])
+        .args(&command[1..])
+        .stdout(Stdio::from(std::io::stderr()))
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("cannot run '{}'", command[0]));
+    if let Some(set) = original {
+        sched_setaffinity(Pid::from_raw(0), &set)?;
     }
+    child
 }
 
-fn num_cpus() -> usize {
-    let sys = sysinfo::System::new_all();
-    sys.cpus().len()
+/// Pin this thread to the middle CPU it may use, and return the previous affinity.
+fn pin_to_one_cpu() -> Option<CpuSet> {
+    let this_thread = Pid::from_raw(0);
+    let original = sched_getaffinity(this_thread).ok()?;
+    let allowed: Vec<usize> = (0..CpuSet::count())
+        .filter(|&cpu| original.is_set(cpu).unwrap_or(false))
+        .collect();
+    let mut one = CpuSet::new();
+    one.set(*allowed.get(allowed.len() / 2)?).ok()?;
+    sched_setaffinity(this_thread, &one).ok()?;
+    Some(original)
 }
 
 // ── Summary ───────────────────────────────────────────────────
 
+fn sorted(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut v: Vec<f64> = values.collect();
+    v.sort_by(f64::total_cmp);
+    v
+}
+
+fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let v = sorted(values);
+    (!v.is_empty()).then(|| normalizer::median(&v))
+}
+
 fn build_summary(
     measurements: &[Measurement],
     host: &HostInfo,
-    warnings: &[String],
-    force: bool,
+    mut warnings: Vec<String>,
 ) -> Summary {
-    let mut totals: Vec<f64> = measurements.iter().map(|m| m.energy.total_joules).collect();
-    totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-    let mut pkg_watts: Vec<f64> = measurements
-        .iter()
-        .filter_map(|m| m.power.pkg_avg_watts)
-        .collect();
-    pkg_watts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
+    let totals = sorted(measurements.iter().map(|m| m.energy.total_joules));
     let median_total = normalizer::median(&totals);
     let p5 = normalizer::percentile(&totals, 5);
     let p95 = normalizer::percentile(&totals, 95);
     let noise = normalizer::noise_pct(median_total, p5, p95);
 
-    let median_pkg = if pkg_watts.is_empty() {
-        None
-    } else {
-        Some(normalizer::median(&pkg_watts))
+    let median_pkg_watts = median(measurements.iter().filter_map(|m| m.power.pkg_avg_watts));
+    let median_pkg_joules = median(measurements.iter().filter_map(|m| m.energy.pkg_joules));
+    let median_duration = median(measurements.iter().map(|m| m.duration_s)).unwrap_or(0.0);
+
+    let ees = match (median_pkg_joules, host.cpu_tdp_watts) {
+        (Some(joules), Some(tdp)) => normalizer::compute_ees(joules, tdp, median_duration),
+        _ => None,
     };
 
-    let mut durations: Vec<f64> = measurements.iter().map(|m| m.duration_s).collect();
-    durations.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median_duration = normalizer::median(&durations);
-
-    let ees = host
-        .cpu_tdp_watts
-        .and_then(|tdp| normalizer::compute_ees(median_total, tdp, median_duration));
-
-    let mut out_warnings = warnings.to_vec();
-    if noise > 15.0 {
-        out_warnings.push(format!(
-            "High measurement noise: {:.1}% (threshold: 15%)",
-            noise
+    if let (Some(watts), Some(tdp)) = (median_pkg_watts, host.cpu_tdp_watts) {
+        if watts > tdp * 0.95 {
+            warnings.push("Thermal throttling likely (avg power > 95% TDP)".into());
+        }
+    }
+    if median_duration < MIN_RELIABLE_DURATION_S {
+        warnings.push(format!(
+            "Benchmark takes only {:.0} ms; make it run for at least 100 ms for a reliable reading",
+            median_duration * 1000.0
         ));
     }
-
-    let valid = noise <= 15.0;
-    if noise > 20.0 && !force {
-        eprintln!(
-            "Warning: noise {:.1}% exceeds 20%. Use --force to accept.",
-            noise
-        );
+    if median_total <= 0.0 {
+        warnings.push("The energy counters did not advance during the benchmark".into());
+    }
+    if noise > MAX_NOISE_PCT {
+        warnings.push(format!(
+            "High measurement noise: {noise:.1}% (threshold: {MAX_NOISE_PCT}%)"
+        ));
     }
 
     Summary {
         median_total_joules: median_total,
         p5_total_joules: p5,
         p95_total_joules: p95,
-        median_pkg_watts: median_pkg,
+        median_pkg_watts,
         ees,
         noise_pct: noise,
-        valid,
-        warnings: out_warnings,
+        valid: noise <= MAX_NOISE_PCT && median_total > 0.0,
+        warnings,
     }
 }
 
 // ── Host Info ─────────────────────────────────────────────────
 
-fn build_host_info(available: &[String], gpu_requested: bool) -> HostInfo {
-    let sys = sysinfo::System::new_all();
-
-    let cpu_vendor = sys
-        .cpus()
-        .first()
-        .map(|c| {
-            let brand = c.brand().to_lowercase();
-            if brand.contains("intel") {
-                "GenuineIntel".into()
-            } else if brand.contains("amd") || brand.contains("ryzen") {
-                "AuthenticAMD".into()
-            } else {
-                "Unknown".into()
-            }
-        })
-        .unwrap_or_else(|| "Unknown".into());
-
-    let cpu_model = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().to_string())
-        .unwrap_or_else(|| "Unknown".into());
+fn build_host_info(rapl: &Rapl, meter: &Meter, config: &RunConfig) -> HostInfo {
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::new().with_cpu(sysinfo::CpuRefreshKind::new()),
+    );
+    let cpu_text = |f: fn(&sysinfo::Cpu) -> &str| {
+        let text = sys.cpus().first().map(f).unwrap_or("").trim();
+        if text.is_empty() { "Unknown" } else { text }.to_string()
+    };
 
     HostInfo {
-        cpu_vendor,
-        cpu_model,
-        cpu_tdp_watts: normalizer::detect_tdp_watts(),
-        cpu_sockets: sys.physical_core_count().unwrap_or(1) as u32,
-        rapl_method: if available.is_empty() {
-            "estimated".into()
-        } else {
-            crate::rapl::detect_method().into()
-        },
-        gpu: if gpu_requested {
-            crate::gpu::detect_gpus()
+        cpu_vendor: cpu_text(|c| c.vendor_id()),
+        cpu_model: cpu_text(|c| c.brand()),
+        cpu_tdp_watts: crate::rapl::detect_tdp_watts(rapl),
+        cpu_sockets: count_sockets(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default()),
+        rapl_method: rapl.method.into(),
+        gpu: if meter.gpu.is_some() {
+            crate::gpu::detect_gpus(&config.sysfs)
         } else {
             Vec::new()
         },
     }
+}
+
+fn count_sockets(cpuinfo: &str) -> u32 {
+    let ids: std::collections::HashSet<&str> = cpuinfo
+        .lines()
+        .filter(|l| l.starts_with("physical id"))
+        .collect();
+    ids.len().max(1) as u32
 }
 
 // ── Timestamp ─────────────────────────────────────────────────
@@ -444,4 +455,36 @@ fn iso8601_now() -> String {
 
 fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn energy(pkg: Option<f64>, pp0: Option<f64>, dram: Option<f64>, psys: Option<f64>) -> Energy {
+        Energy {
+            pkg_joules: pkg,
+            pp0_joules: pp0,
+            dram_joules: dram,
+            psys_joules: psys,
+            gpu_joules: Some(1.0),
+            total_joules: 0.0,
+        }
+    }
+
+    #[test]
+    fn test_total_counts_no_energy_twice() {
+        let (a, b, c, d) = (Some(100.0), Some(60.0), Some(10.0), Some(150.0));
+        assert_eq!(total_joules(&energy(a, b, c, d)), 111.0);
+        assert_eq!(total_joules(&energy(None, b, None, None)), 61.0);
+        assert_eq!(total_joules(&energy(None, None, c, d)), 151.0);
+        assert_eq!(total_joules(&energy(None, None, c, None)), 11.0);
+    }
+
+    #[test]
+    fn test_count_sockets() {
+        let two = "physical id\t: 0\nphysical id\t: 0\nphysical id\t: 1\n";
+        assert_eq!(count_sockets(two), 2);
+        assert_eq!(count_sockets(""), 1);
+    }
 }
