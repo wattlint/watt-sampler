@@ -2,13 +2,18 @@ name: Build binaries
 
 on:
   workflow_call:
+    inputs:
+      os:
+        description: Build only for linux or macos
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  linux:
     name: ${{ matrix.artifact }}
+    if: inputs.os != 'macos'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -20,12 +25,8 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             artifact: watt-sampler-linux-arm64
             os: ubuntu-22.04
-          - target: aarch64-apple-darwin
-            artifact: watt-sampler-macos-arm64
-            # Cross-compiled, because GitHub is often short of Arm Macs.
-            os: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
+    steps: &steps
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -51,7 +52,20 @@ jobs:
           cp target/${{ matrix.target }}/release/watt-sampler ${{ matrix.artifact }}
           shasum -a 256 ${{ matrix.artifact }} | tee ${{ matrix.artifact }}.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}*
+
+  macos:
+    name: ${{ matrix.artifact }}
+    if: inputs.os != 'linux'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            artifact: watt-sampler-macos-arm64
+            # Cross-compiled, because GitHub is often short of Arm Macs.
+            os: macos-15-intel
+    steps: *steps

@@ -579,7 +579,8 @@ fn build_summary(
 
 fn build_host_info(rapl: &Rapl, meter: &Meter, config: &RunConfig) -> HostInfo {
     let mut sys = sysinfo::System::new_with_specifics(
-        sysinfo::RefreshKind::new().with_cpu(sysinfo::CpuRefreshKind::new().with_cpu_usage()),
+        sysinfo::RefreshKind::nothing()
+            .with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage()),
     );
     // CPU use is the difference between two readings.
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(300)));
@@ -600,7 +601,7 @@ fn build_host_info(rapl: &Rapl, meter: &Meter, config: &RunConfig) -> HostInfo {
         } else {
             Vec::new()
         },
-        background_cpu_pct: Some(sys.global_cpu_info().cpu_usage() as f64),
+        background_cpu_pct: Some(sys.global_cpu_usage() as f64),
     }
 }
 
