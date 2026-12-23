@@ -335,3 +335,79 @@ fn diff_detects_regressions_and_refuses_unlike_runs() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("different domains"));
 }
+
+/// `tests/data/run.json` is a run of `sleep 2` against a simulated 10 W counter.
+const SAVED_RUN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/run.json");
+
+fn carbon(args: &[&str]) -> Output {
+    let mut all = vec!["carbon", "--input", SAVED_RUN];
+    all.extend(args);
+    sampler(Path::new("/nonexistent"), &all)
+}
+
+#[test]
+fn carbon_follows_the_sci_formula() {
+    let run: Value = serde_json::from_str(&fs::read_to_string(SAVED_RUN).unwrap()).unwrap();
+    let kwh = run["summary"]["median_total_joules"].as_f64().unwrap() / 3.6e6;
+
+    let out = carbon(&[
+        "--grid-intensity",
+        "400",
+        "--embodied",
+        "1000000",
+        "--lifespan-years",
+        "5",
+        "--resource-share",
+        "0.5",
+        "--functional-unit",
+        "request",
+        "--units-per-run",
+        "100",
+        "--output",
+        "json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let close = |key: &str, expected: f64| {
+        let got = r[key].as_f64().unwrap();
+        assert!(
+            (got / expected - 1.0).abs() < 1e-9,
+            "{key}: {got} {expected}"
+        );
+    };
+    let operational = kwh * 400.0;
+    let duration = r["duration_s"].as_f64().unwrap();
+    assert!((duration - 2.0).abs() < 0.1);
+    let embodied = 1e6 * duration / (5.0 * 365.0 * 86400.0) * 0.5;
+    close("operational_gco2eq", operational);
+    close("embodied_gco2eq", embodied);
+    close("sci_gco2eq_per_unit", (operational + embodied) / 100.0);
+}
+
+#[test]
+fn carbon_gives_no_sci_score_without_embodied_emissions() {
+    let out = carbon(&["--grid-intensity", "400", "--output", "json"]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(r["operational_gco2eq"].as_f64().unwrap() > 0.0);
+    assert!(r["embodied_gco2eq"].is_null() && r["sci_gco2eq_per_unit"].is_null());
+
+    let human = carbon(&["--grid-intensity", "400"]);
+    assert!(String::from_utf8_lossy(&human.stdout).contains("No SCI score"));
+}
+
+#[test]
+fn carbon_rejects_missing_or_impossible_inputs() {
+    for args in [
+        &[][..],
+        &["--grid-intensity", "-1"],
+        &["--grid-intensity", "NaN"],
+        &["--grid-intensity", "400", "--lifespan-years", "0"],
+        &["--grid-intensity", "400", "--resource-share", "1.5"],
+        &["--grid-intensity", "400", "--units-per-run", "0"],
+        &["--grid-intensity", "400", "--functional-unit", "a: b"],
+    ] {
+        let out = carbon(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}

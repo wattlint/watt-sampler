@@ -1,4 +1,5 @@
 mod amd_rapl;
+mod carbon;
 mod diff;
 mod gpu;
 mod normalizer;
@@ -81,8 +82,66 @@ enum Commands {
         fail: bool,
     },
 
+    /// Convert a measurement to carbon emissions, following the SCI specification
+    Carbon {
+        /// Measurement JSON written by `run`
+        #[arg(long)]
+        input: String,
+
+        /// Carbon intensity of the electricity in gCO2eq/kWh
+        #[arg(long, value_parser = not_negative)]
+        grid_intensity: f64,
+
+        /// Embodied emissions of the whole machine in gCO2eq (needed for an SCI score)
+        #[arg(long, value_parser = not_negative)]
+        embodied: Option<f64>,
+
+        /// Expected lifespan of the machine in years
+        #[arg(long, default_value_t = 4.0, value_parser = positive)]
+        lifespan_years: f64,
+
+        /// Share of the machine reserved for the benchmark, from 0 to 1
+        #[arg(long, default_value_t = 1.0, value_parser = share)]
+        resource_share: f64,
+
+        /// What the emissions are reported per, for example "request"
+        #[arg(long, default_value = "run")]
+        functional_unit: String,
+
+        /// How many functional units one run of the benchmark processes
+        #[arg(long, default_value_t = 1.0, value_parser = positive)]
+        units_per_run: f64,
+
+        /// Output format; "manifest" is a manifest for the Impact Framework
+        #[arg(long, default_value = "human", value_parser = ["human", "json", "manifest"])]
+        output: String,
+    },
+
     /// Detect hardware capabilities
     CheckHardware,
+}
+
+fn number(text: &str, ok: fn(f64) -> bool, expected: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(n) if n.is_finite() && ok(n) => Ok(n),
+        _ => Err(format!("expected {expected}")),
+    }
+}
+
+fn not_negative(text: &str) -> Result<f64, String> {
+    number(text, |n| n >= 0.0, "a number of 0 or more")
+}
+
+fn positive(text: &str) -> Result<f64, String> {
+    number(text, |n| n > 0.0, "a number above 0")
+}
+
+fn share(text: &str) -> Result<f64, String> {
+    number(
+        text,
+        |n| n > 0.0 && n <= 1.0,
+        "a number above 0 and up to 1",
+    )
 }
 
 fn main() {
@@ -117,6 +176,27 @@ fn main() {
             output,
             fail,
         } => cmd_diff(&baseline, &current, threshold, &output, fail),
+        Commands::Carbon {
+            input,
+            grid_intensity,
+            embodied,
+            lifespan_years,
+            resource_share,
+            functional_unit,
+            units_per_run,
+            output,
+        } => cmd_carbon(
+            &input,
+            &output,
+            carbon::CarbonConfig {
+                grid_intensity,
+                embodied_total: embodied,
+                lifespan_years,
+                resource_share,
+                functional_unit,
+                units_per_run,
+            },
+        ),
         Commands::CheckHardware => cmd_check_hardware(&sysfs),
     };
 
@@ -212,6 +292,33 @@ fn cmd_diff(
     } else {
         0
     }
+}
+
+fn cmd_carbon(input: &str, output: &str, config: carbon::CarbonConfig) -> i32 {
+    let run: runner::RunResult = match read_json(input) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error reading {input}: {e}");
+            return 2;
+        }
+    };
+    let result = match carbon::carbon(&run, &config) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            return 2;
+        }
+    };
+    if !run.summary.valid {
+        eprintln!("Warning: the run is marked as not valid");
+    }
+
+    match output {
+        "json" => println!("{}", serde_json::to_string_pretty(&result).unwrap()),
+        "manifest" => print!("{}", carbon::to_manifest(&run, &result, &config)),
+        _ => print!("{}", carbon::to_human(&result)),
+    }
+    0
 }
 
 fn cmd_check_hardware(sysfs: &Path) -> i32 {

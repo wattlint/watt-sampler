@@ -1,0 +1,144 @@
+{
+  "schema_version": "1",
+  "timestamp_utc": "2026-12-23T12:49:35Z",
+  "host": {
+    "cpu_vendor": "Simulated",
+    "cpu_model": "Simulated 10 W counter",
+    "cpu_tdp_watts": null,
+    "cpu_sockets": 1,
+    "rapl_method": "powercap",
+    "gpu": []
+  },
+  "benchmark": {
+    "command": "sleep 2",
+    "iterations_requested": 7,
+    "warmup_iters": 2,
+    "domains_measured": [
+      "pkg"
+    ]
+  },
+  "measurements": [
+    {
+      "iteration": 1,
+      "duration_s": 2.00209196,
+      "energy": {
+        "pkg_joules": 20.06829,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.06829
+      },
+      "power": {
+        "pkg_avg_watts": 10.023660451640794,
+        "gpu_avg_watts": null
+      }
+    },
+    {
+      "iteration": 2,
+      "duration_s": 2.00250621,
+      "energy": {
+        "pkg_joules": 20.029745,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.029745
+      },
+      "power": {
+        "pkg_avg_watts": 10.00233851958941,
+        "gpu_avg_watts": null
+      }
+    },
+    {
+      "iteration": 3,
+      "duration_s": 2.002511375,
+      "energy": {
+        "pkg_joules": 20.02151,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.02151
+      },
+      "power": {
+        "pkg_avg_watts": 9.998200384754368,
+        "gpu_avg_watts": null
+      }
+    },
+    {
+      "iteration": 4,
+      "duration_s": 2.002581251,
+      "energy": {
+        "pkg_joules": 20.030956,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.030956
+      },
+      "power": {
+        "pkg_avg_watts": 10.002568430118593,
+        "gpu_avg_watts": null
+      }
+    },
+    {
+      "iteration": 5,
+      "duration_s": 2.005321584,
+      "energy": {
+        "pkg_joules": 20.057432,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.057432
+      },
+      "power": {
+        "pkg_avg_watts": 10.002102485722808,
+        "gpu_avg_watts": null
+      }
+    },
+    {
+      "iteration": 6,
+      "duration_s": 2.002161959,
+      "energy": {
+        "pkg_joules": 20.020197,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.020197
+      },
+      "power": {
+        "pkg_avg_watts": 9.999289473065051,
+        "gpu_avg_watts": null
+      }
+    },
+    {
+      "iteration": 7,
+      "duration_s": 2.00104271,
+      "energy": {
+        "pkg_joules": 20.011521,
+        "pp0_joules": null,
+        "dram_joules": null,
+        "psys_joules": null,
+        "gpu_joules": null,
+        "total_joules": 20.011521
+      },
+      "power": {
+        "pkg_avg_watts": 10.000546664993472,
+        "gpu_avg_watts": null
+      }
+    }
+  ],
+  "summary": {
+    "median_total_joules": 20.029745,
+    "p5_total_joules": 20.011521,
+    "p95_total_joules": 20.06829,
+    "median_pkg_watts": 10.002102485722808,
+    "ees": null,
+    "noise_pct": 0.2834234784317161,
+    "valid": true,
+    "warnings": []
+  }
+}
