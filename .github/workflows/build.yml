@@ -22,7 +22,8 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-apple-darwin
             artifact: watt-sampler-macos-arm64
-            os: macos-latest
+            # Cross-compiled, because GitHub is often short of Arm Macs.
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
