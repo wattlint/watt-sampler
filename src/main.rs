@@ -7,6 +7,7 @@ mod report;
 mod runner;
 
 use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
 use std::process;
 
 #[derive(Parser)]
@@ -16,6 +17,10 @@ use std::process;
     about = "Energy measurement CLI using hardware performance counters"
 )]
 struct Cli {
+    /// Read counters from this directory instead of /sys (for tests)
+    #[arg(long, global = true, hide = true, default_value = "/sys")]
+    sysfs_root: PathBuf,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -25,26 +30,26 @@ enum Commands {
     /// Run a benchmark and measure energy consumption
     Run {
         /// Number of measurement iterations
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
         iterations: u32,
 
         /// Warmup iterations to discard
         #[arg(long, default_value_t = 2)]
         warmup: u32,
 
-        /// RAPL domains to measure (comma-separated)
+        /// Domains to measure: pkg, pp0, dram, psys, gpu (comma-separated)
         #[arg(long, default_value = "pkg,gpu")]
         domains: String,
 
         /// Output format
-        #[arg(long, default_value = "json")]
+        #[arg(long, default_value = "json", value_parser = ["json", "human"])]
         output: String,
 
-        /// Skip CPU affinity pinning (for VMs)
+        /// Do not pin the benchmark to one CPU (use for multi-threaded benchmarks)
         #[arg(long)]
         no_affinity: bool,
 
-        /// Continue even if noise > 20%
+        /// Exit 0 even if the measurement is not valid
         #[arg(long)]
         force: bool,
 
@@ -68,7 +73,7 @@ enum Commands {
         threshold: f64,
 
         /// Output format: human, json, markdown
-        #[arg(long, default_value = "human")]
+        #[arg(long, default_value = "human", value_parser = ["human", "json", "markdown"])]
         output: String,
 
         /// Exit 1 if regression detected
@@ -83,6 +88,7 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
 
+    let sysfs = cli.sysfs_root;
     let exit_code = match cli.command {
         Commands::Run {
             iterations,
@@ -93,13 +99,16 @@ fn main() {
             force,
             command,
         } => cmd_run(
-            iterations,
-            warmup,
-            &domains,
-            &output,
-            no_affinity,
-            force,
             &command,
+            &output,
+            force,
+            runner::RunConfig {
+                iterations,
+                warmup,
+                domains: domains.split(',').map(|d| d.trim().to_string()).collect(),
+                no_affinity,
+                sysfs,
+            },
         ),
         Commands::Diff {
             baseline,
@@ -108,35 +117,17 @@ fn main() {
             output,
             fail,
         } => cmd_diff(&baseline, &current, threshold, &output, fail),
-        Commands::CheckHardware => cmd_check_hardware(),
+        Commands::CheckHardware => cmd_check_hardware(&sysfs),
     };
 
     process::exit(exit_code);
 }
 
-fn cmd_run(
-    iterations: u32,
-    warmup: u32,
-    domains_str: &str,
-    output: &str,
-    no_affinity: bool,
-    force: bool,
-    command: &[String],
-) -> i32 {
+fn cmd_run(command: &[String], output: &str, force: bool, config: runner::RunConfig) -> i32 {
     if command.is_empty() {
         eprintln!("Error: no command specified. Usage: watt-sampler run -- <COMMAND> [ARGS...]");
         return 2;
     }
-
-    let domains: Vec<String> = domains_str.split(',').map(String::from).collect();
-
-    let config = runner::RunConfig {
-        iterations,
-        warmup,
-        domains,
-        no_affinity,
-        force,
-    };
 
     match runner::run(command, &config) {
         Ok(result) => {
@@ -152,14 +143,19 @@ fn cmd_run(
                 }
             }
 
+            for w in &result.summary.warnings {
+                eprintln!("Warning: {w}");
+            }
+
             if !valid && !force {
+                eprintln!("The measurement is not valid. Use --force to accept it.");
                 1
             } else {
                 0
             }
         }
         Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("Error: {e:#}");
             2
         }
     }
@@ -188,7 +184,22 @@ fn cmd_diff(
         }
     };
 
-    let result = diff::diff(&baseline, &current, threshold);
+    let result = match diff::diff(&baseline, &current, threshold) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            return 2;
+        }
+    };
+    if baseline.host.cpu_model != current.host.cpu_model {
+        eprintln!(
+            "Warning: the runs used different CPUs ({} and {})",
+            baseline.host.cpu_model, current.host.cpu_model
+        );
+    }
+    if !baseline.summary.valid || !current.summary.valid {
+        eprintln!("Warning: at least one of the runs is marked as not valid");
+    }
 
     match output {
         "json" => println!("{}", report::diff_to_json(&result)),
@@ -203,29 +214,34 @@ fn cmd_diff(
     }
 }
 
-fn cmd_check_hardware() -> i32 {
-    let rapl_method = rapl::detect_method();
-    let available = rapl::available_domains(
-        &rapl::DOMAINS
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>(),
-    );
-    let gpus = gpu::detect_gpus();
+fn cmd_check_hardware(sysfs: &Path) -> i32 {
+    let rapl = rapl::Rapl::discover(sysfs);
+    let gpus = gpu::detect_gpus(sysfs);
+
+    let mut readable = true;
+    for zone in &rapl.zones {
+        if let Err(e) = zone.read_uj() {
+            eprintln!("Error: {e:#}");
+            readable = false;
+            break;
+        }
+    }
+    let available = (!rapl.zones.is_empty() && readable) || !gpus.is_empty();
 
     let info = serde_json::json!({
-        "rapl_method": rapl_method,
-        "rapl_domains": available,
+        "rapl_method": rapl.method,
+        "rapl_domains": rapl.domains(),
+        "rapl_readable": !rapl.zones.is_empty() && readable,
         "gpu": gpus,
-        "estimated": rapl_method == "estimated" && gpus.is_empty(),
+        "available": available,
     });
 
     println!("{}", serde_json::to_string_pretty(&info).unwrap());
 
-    if rapl_method == "estimated" && gpus.is_empty() {
-        2
-    } else {
+    if available {
         0
+    } else {
+        2
     }
 }
 

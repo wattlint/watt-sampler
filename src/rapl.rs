@@ -1,173 +1,222 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 pub const DOMAINS: &[&str] = &["pkg", "pp0", "dram", "psys"];
 
-// Intel RAPL sysfs paths (powercap)
-pub const POWERCAP_SYSFS: &[(&str, &str)] = &[
-    (
-        "pkg",
-        "/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj",
-    ),
-    (
-        "pp0",
-        "/sys/class/powercap/intel-rapl/intel-rapl:0:0/energy_uj",
-    ),
-    (
-        "dram",
-        "/sys/class/powercap/intel-rapl/intel-rapl:0:2/energy_uj",
-    ),
-    (
-        "psys",
-        "/sys/class/powercap/intel-rapl/intel-rapl:1/energy_uj",
-    ),
-];
-
-// ── Accumulator ───────────────────────────────────────────────
-
-/// Monotonic accumulator for 32-bit RAPL energy counters.
-/// RAPL registers overflow every ~52 min at 84W.
-pub struct RaplAccumulator {
-    last_raw: u64,
-    pub cumulative_uj: u128,
+/// One energy counter exposed by the kernel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Zone {
+    pub domain: &'static str,
+    pub energy_path: PathBuf,
+    /// Value at which the counter wraps. `None` for counters that do not wrap.
+    pub max_range_uj: Option<u64>,
 }
 
-impl RaplAccumulator {
-    pub fn new(initial_raw: u64) -> Self {
+impl Zone {
+    pub fn read_uj(&self) -> Result<u64> {
+        let path = self.energy_path.display();
+        let text = fs::read_to_string(&self.energy_path).map_err(|e| {
+            if e.kind() == ErrorKind::PermissionDenied {
+                anyhow::anyhow!(
+                    "no permission to read {path}. The kernel makes energy counters \
+                     root-only by default: run as root, or grant read access to this file"
+                )
+            } else {
+                anyhow::anyhow!("cannot read {path}: {e}")
+            }
+        })?;
+        text.trim()
+            .parse()
+            .with_context(|| format!("unexpected value in {path}"))
+    }
+}
+
+/// The energy counters found on this machine.
+pub struct Rapl {
+    pub method: &'static str,
+    pub zones: Vec<Zone>,
+}
+
+impl Rapl {
+    /// Find energy counters under `sysfs`, trying powercap and then the amd_energy driver.
+    pub fn discover(sysfs: &Path) -> Self {
+        for (method, zones) in [
+            ("powercap", powercap_zones(sysfs)),
+            ("amd_energy", crate::amd_rapl::zones(sysfs)),
+        ] {
+            if !zones.is_empty() {
+                return Self { method, zones };
+            }
+        }
+        Self {
+            method: "none",
+            zones: Vec::new(),
+        }
+    }
+
+    /// Domains that have at least one counter, in the order of `DOMAINS`.
+    pub fn domains(&self) -> Vec<&'static str> {
+        DOMAINS
+            .iter()
+            .copied()
+            .filter(|d| self.zones.iter().any(|z| z.domain == *d))
+            .collect()
+    }
+}
+
+/// Zone numbering differs between machines (`intel-rapl:1` is the second socket on some and
+/// psys on others), so zones are identified by their `name` file.
+fn powercap_zones(sysfs: &Path) -> Vec<Zone> {
+    let Ok(entries) = fs::read_dir(sysfs.join("class/powercap")) else {
+        return Vec::new();
+    };
+    let mut zones: Vec<Zone> = entries
+        .filter_map(|e| e.ok())
+        // Excludes intel-rapl-mmio:*, a second view of the same package counters.
+        .filter(|e| e.file_name().to_string_lossy().starts_with("intel-rapl:"))
+        .filter_map(|e| {
+            let name = fs::read_to_string(e.path().join("name")).ok()?;
+            let domain = match name.trim() {
+                n if n.starts_with("package") => "pkg",
+                "core" => "pp0",
+                "dram" => "dram",
+                "psys" => "psys",
+                _ => return None,
+            };
+            Some(Zone {
+                domain,
+                energy_path: e.path().join("energy_uj"),
+                max_range_uj: read_number(&e.path().join("max_energy_range_uj")),
+            })
+        })
+        .collect();
+    zones.sort_by(|a, b| a.energy_path.cmp(&b.energy_path));
+    zones
+}
+
+/// Combined TDP of all CPU packages in watts.
+pub fn detect_tdp_watts(rapl: &Rapl) -> Option<f64> {
+    let limits: Option<Vec<u64>> = rapl
+        .zones
+        .iter()
+        .filter(|z| z.domain == "pkg")
+        .map(|z| {
+            let dir = z.energy_path.parent()?;
+            // max_power is the rated TDP. power_limit is what firmware or the user configured,
+            // so it is only a fallback.
+            ["constraint_0_max_power_uw", "constraint_0_power_limit_uw"]
+                .iter()
+                .filter_map(|f| read_number(&dir.join(f)))
+                .find(|&uw| uw > 0)
+        })
+        .collect();
+    limits
+        .filter(|l| !l.is_empty())
+        .map(|l| l.iter().sum::<u64>() as f64 / 1_000_000.0)
+}
+
+fn read_number(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Adds up a counter that may wrap at `max_range_uj`.
+struct Accumulator {
+    last_raw: u64,
+    max_range_uj: Option<u64>,
+    total_uj: u64,
+}
+
+impl Accumulator {
+    fn new(initial_raw: u64, max_range_uj: Option<u64>) -> Self {
         Self {
             last_raw: initial_raw,
-            cumulative_uj: 0,
+            max_range_uj,
+            total_uj: 0,
         }
     }
 
-    pub fn update(&mut self, new_raw: u64) {
-        if new_raw < self.last_raw {
-            self.cumulative_uj += (u32::MAX as u128 - self.last_raw as u128) + new_raw as u128 + 1;
+    fn update(&mut self, raw: u64) -> Result<()> {
+        self.total_uj += if raw >= self.last_raw {
+            raw - self.last_raw
         } else {
-            self.cumulative_uj += (new_raw - self.last_raw) as u128;
-        }
-        self.last_raw = new_raw;
-    }
-
-    pub fn total_joules(&self) -> f64 {
-        self.cumulative_uj as f64 / 1_000_000.0
+            match self.max_range_uj {
+                Some(max) if max >= self.last_raw => max - self.last_raw + raw,
+                _ => bail!("energy counter went backwards ({} to {raw})", self.last_raw),
+            }
+        };
+        self.last_raw = raw;
+        Ok(())
     }
 }
 
-// ── Reader ────────────────────────────────────────────────────
-
-/// Per-domain RAPL reader. Reads from sysfs energy_uj files.
-pub struct RaplReader {
-    path: String,
-    accumulator: RaplAccumulator,
+/// Measures one domain, summed over all CPU packages.
+pub struct DomainReader {
+    pub domain: &'static str,
+    counters: Vec<(Zone, Accumulator)>,
 }
 
-impl RaplReader {
-    pub fn new(domain: &str) -> Result<Self> {
-        let path = find_energy_path(domain)
-            .ok_or_else(|| anyhow::anyhow!("No RAPL source for domain '{}'", domain))?;
-        let initial = Self::read_uj(&path)?;
-        Ok(Self {
-            path,
-            accumulator: RaplAccumulator::new(initial),
-        })
+impl DomainReader {
+    pub fn new(domain: &'static str, rapl: &Rapl) -> Result<Self> {
+        let mut reader = Self {
+            domain,
+            counters: rapl
+                .zones
+                .iter()
+                .filter(|z| z.domain == domain)
+                .map(|z| (z.clone(), Accumulator::new(0, z.max_range_uj)))
+                .collect(),
+        };
+        reader.reset()?;
+        Ok(reader)
     }
 
-    #[allow(dead_code)]
-    pub fn method(&self) -> &str {
-        if self.path.contains("amd_energy") {
-            "amd_energy"
-        } else {
-            "powercap"
+    /// Start a new measurement at the current counter values.
+    pub fn reset(&mut self) -> Result<()> {
+        for (zone, acc) in &mut self.counters {
+            *acc = Accumulator::new(zone.read_uj()?, zone.max_range_uj);
         }
-    }
-
-    fn read_uj(path: &str) -> Result<u64> {
-        Ok(fs::read_to_string(path)?.trim().parse::<u64>()?)
+        Ok(())
     }
 
     pub fn update(&mut self) -> Result<()> {
-        let raw = Self::read_uj(&self.path)?;
-        self.accumulator.update(raw);
+        for (zone, acc) in &mut self.counters {
+            acc.update(zone.read_uj()?)
+                .with_context(|| zone.energy_path.display().to_string())?;
+        }
         Ok(())
     }
 
     pub fn total_joules(&self) -> f64 {
-        self.accumulator.total_joules()
+        self.counters.iter().map(|(_, a)| a.total_uj).sum::<u64>() as f64 / 1_000_000.0
     }
 }
-
-// ── Discovery ─────────────────────────────────────────────────
-
-/// Find the sysfs energy path for a domain, trying powercap then AMD.
-fn find_energy_path(domain: &str) -> Option<String> {
-    // Intel powercap
-    if let Some((_, path)) = POWERCAP_SYSFS.iter().find(|(d, _)| *d == domain) {
-        if Path::new(path).exists() {
-            return Some(path.to_string());
-        }
-    }
-
-    // AMD sysfs
-    if let Some(path) = crate::amd_rapl::find_path(domain) {
-        return Some(path);
-    }
-
-    None
-}
-
-pub fn available_domains(requested: &[String]) -> Vec<String> {
-    requested
-        .iter()
-        .filter(|d| find_energy_path(d).is_some())
-        .cloned()
-        .collect()
-}
-
-pub fn detect_method() -> &'static str {
-    for (_, path) in POWERCAP_SYSFS {
-        if Path::new(path).exists() {
-            return "powercap";
-        }
-    }
-    if crate::amd_rapl::available() {
-        return "amd_energy";
-    }
-    "estimated"
-}
-
-// ── Tests ─────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // max_energy_range_uj of a typical Intel package zone. It is far above u32::MAX.
+    const RANGE: u64 = 262_143_328_850;
+
     #[test]
-    fn test_overflow_detection() {
-        let mut acc = RaplAccumulator::new(u32::MAX as u64 - 100);
-        acc.update(50);
-        assert_eq!(acc.cumulative_uj, 151);
+    fn test_no_wrap() {
+        let mut acc = Accumulator::new(1000, Some(RANGE));
+        acc.update(2000).unwrap();
+        assert_eq!(acc.total_uj, 1000);
     }
 
     #[test]
-    fn test_no_overflow() {
-        let mut acc = RaplAccumulator::new(1000);
-        acc.update(2000);
-        assert_eq!(acc.cumulative_uj, 1000);
+    fn test_wrap_uses_zone_range() {
+        let mut acc = Accumulator::new(RANGE - 100, Some(RANGE));
+        acc.update(50).unwrap();
+        assert_eq!(acc.total_uj, 150);
     }
 
     #[test]
-    fn test_exact_overflow_boundary() {
-        let mut acc = RaplAccumulator::new(u32::MAX as u64);
-        acc.update(0);
-        assert_eq!(acc.cumulative_uj, 1);
-    }
-
-    #[test]
-    fn test_joules_conversion() {
-        let mut acc = RaplAccumulator::new(0);
-        acc.update(1_500_000);
-        assert!((acc.total_joules() - 1.5).abs() < 1e-9);
+    fn test_backwards_counter_without_range_is_an_error() {
+        assert!(Accumulator::new(100, None).update(50).is_err());
+        assert!(Accumulator::new(100, Some(60)).update(50).is_err());
     }
 }

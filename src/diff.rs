@@ -1,6 +1,7 @@
 use crate::runner::{Measurement, RunResult};
+use anyhow::{bail, Result};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
 pub struct DiffResult {
@@ -10,7 +11,7 @@ pub struct DiffResult {
     pub delta_pct: f64,
     pub threshold_pct: f64,
     pub regression: bool,
-    pub domains: HashMap<String, DomainDelta>,
+    pub domains: BTreeMap<String, DomainDelta>,
 }
 
 #[derive(Debug, Serialize)]
@@ -21,14 +22,28 @@ pub struct DomainDelta {
     pub delta_pct: f64,
 }
 
-/// Compare baseline and current measurements.
-pub fn diff(baseline: &RunResult, current: &RunResult, threshold_pct: f64) -> DiffResult {
+/// Compare baseline and current measurements. Fails if they are not comparable.
+pub fn diff(baseline: &RunResult, current: &RunResult, threshold_pct: f64) -> Result<DiffResult> {
+    let (b, c) = (&baseline.benchmark, &current.benchmark);
+    if b.domains_measured != c.domains_measured {
+        bail!(
+            "the runs measured different domains ({} and {}), so their totals cannot be compared",
+            b.domains_measured.join(","),
+            c.domains_measured.join(",")
+        );
+    }
+    for (name, run) in [("baseline", baseline), ("current", current)] {
+        if run.summary.median_total_joules <= 0.0 {
+            bail!("the {name} run contains no energy reading");
+        }
+    }
+
     let baseline_j = baseline.summary.median_total_joules;
     let current_j = current.summary.median_total_joules;
     let delta_j = current_j - baseline_j;
     let delta_pct = safe_pct(delta_j, baseline_j);
 
-    let mut domains = HashMap::new();
+    let mut domains = BTreeMap::new();
 
     type Extractor = fn(&Measurement) -> Option<f64>;
     let domain_extractors: &[(&str, Extractor)] = &[
@@ -55,7 +70,7 @@ pub fn diff(baseline: &RunResult, current: &RunResult, threshold_pct: f64) -> Di
         }
     }
 
-    DiffResult {
+    Ok(DiffResult {
         baseline_joules: baseline_j,
         current_joules: current_j,
         delta_joules: delta_j,
@@ -63,7 +78,7 @@ pub fn diff(baseline: &RunResult, current: &RunResult, threshold_pct: f64) -> Di
         threshold_pct,
         regression: delta_pct > threshold_pct,
         domains,
-    }
+    })
 }
 
 fn median_of(measurements: &[Measurement], f: fn(&Measurement) -> Option<f64>) -> Option<f64> {

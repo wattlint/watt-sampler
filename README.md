@@ -4,7 +4,7 @@ Measure CPU and GPU energy consumption of any command using hardware performance
 
 ## What it does
 
-`watt-sampler` runs your benchmark, reads Intel RAPL and NVIDIA NVML energy counters, and outputs a JSON report with per-domain energy, power stats, and an Energy Efficiency Score.
+`watt-sampler` runs your benchmark, reads the CPU's RAPL energy counters and the GPU's power sensor, and outputs a JSON report with per-domain energy, power stats, and an Energy Efficiency Score.
 
 ```bash
 watt-sampler run -- ./my-benchmark
@@ -29,10 +29,10 @@ watt-sampler run -- ./my-benchmark
 watt-sampler run [OPTIONS] -- <COMMAND> [ARGS...]
   --iterations <N>       Measurement iterations [default: 7]
   --warmup <N>           Warmup iterations to discard [default: 2]
-  --domains <DOMAINS>    RAPL domains: pkg,pp0,dram,psys,gpu [default: pkg,gpu]
+  --domains <DOMAINS>    pkg,pp0,dram,psys,gpu [default: pkg,gpu]
   --output <FORMAT>      json | human [default: json]
-  --no-affinity          Skip CPU affinity pinning
-  --force                Continue even if noise > 20%
+  --no-affinity          Do not pin to one CPU (use for multi-threaded benchmarks)
+  --force                Exit 0 even if the measurement is not valid
 
 watt-sampler diff --baseline <FILE> --current <FILE> [OPTIONS]
   --threshold <PCT>      Regression threshold percent [default: 10]
@@ -42,20 +42,29 @@ watt-sampler diff --baseline <FILE> --current <FILE> [OPTIONS]
 watt-sampler check-hardware
 ```
 
+Exit codes of `run`: 0 for a valid measurement, 1 for one that is too noisy (over 15%) or shows no
+energy use, 2 if nothing could be measured or the benchmark itself failed. `diff` exits 2 if the two
+runs measured different domains.
+
 ## How it works
 
-1. Discovers RAPL energy domains via `/sys/class/powercap/intel-rapl/` (Intel) or `/sys/devices/platform/amd_energy/` (AMD)
-2. Spawns your command, pins it to a middle CPU core to reduce OS jitter
-3. Polls energy counters every 100ms to detect 32-bit counter overflow
-4. Runs 2 warmup + 7 measurement iterations, reports median
-5. Computes Energy Efficiency Score: `joules / (TDP_watts × duration_s)`
+1. Finds energy counters in `/sys/class/powercap/` (Intel, and AMD on Linux 5.11+) or from the `amd_energy` hwmon driver. Counters of all CPU packages are added up.
+2. Runs your command pinned to one CPU to reduce OS jitter.
+3. Reads the counters right before the command starts and right after it exits, and every 100 ms in between to catch counter wraps.
+4. Runs 2 warmup and 7 measured iterations and reports the median.
+5. Computes the Energy Efficiency Score: `package joules / (TDP_watts × duration_s)`.
+
+`total_joules` is `pkg` (or `pp0` if `pkg` is not measured) plus `dram` and `gpu`. `psys` already
+covers the CPU and memory, so it only counts when neither `pkg` nor `pp0` is measured.
+
+RAPL covers the whole CPU package, not only your command, so keep the machine otherwise idle. The
+counters update about once per millisecond: use a benchmark that runs for at least 100 ms.
 
 ## Requirements
 
-- Linux (x86_64 or aarch64)
-- Intel CPU with RAPL (Sandy Bridge+) or AMD CPU with Zen+ (Ryzen 2000+)
-- `perf_event_paranoid ≤ 2` for non-root access, or root for MSR fallback
-- Optional: NVIDIA GPU with NVML driver for GPU energy measurement
+- A physical Linux machine (x86_64) with an Intel CPU (Sandy Bridge or later) or an AMD Zen CPU. Virtual machines, including GitHub-hosted runners, usually have no energy counters. `watt-sampler` then stops with an error; it does not estimate.
+- Read access to the counters, which are root-only by default. See [SETUP.md](SETUP.md#rapl-permissions).
+- Optional: an NVIDIA GPU with its driver, or an AMD GPU using `amdgpu`. GPU energy is integrated from power readings taken every 100 ms.
 
 ## Install
 
