@@ -29,7 +29,14 @@ impl FakeSysfs {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("watt-sampler-{}-{id}", std::process::id()));
+        // In memory, because a stalled disk would stop the counters.
+        let shm = Path::new("/dev/shm");
+        let base = if shm.is_dir() {
+            shm.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("watt-sampler-{}-{id}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         Self {
             root,
