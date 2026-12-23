@@ -626,9 +626,21 @@ fn macos_measures_the_energy_of_the_benchmark_and_its_children() {
     assert!(direct > 0.01 && child > direct * 0.5, "{direct} {child}");
     assert!(idle < direct * 0.2, "{idle} {direct}");
 
-    let (_, warnings) = joules("i=0; while [ $i -lt 100 ]; do /usr/bin/true; i=$((i+1)); done");
+    let many = "i=0; while [ $i -lt 100 ]; do /usr/bin/true; i=$((i+1)); done";
+    let (_, warnings) = joules(many);
     assert!(
         warnings.contains("of the CPU time is covered"),
         "{warnings}"
     );
+    let command = format!("sh -c '{many}'");
+    let compare = |metric: &str| {
+        let start = ["compare", "--iterations", "4", "--metric", metric];
+        let commands = ["--baseline", &command, "--current", &command];
+        let args = [&start[..], &commands[..]].concat();
+        sampler(Path::new("/nonexistent"), &args)
+    };
+    let out = compare("energy");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("incomplete"), "{}", stderr(&out));
+    assert_eq!(compare("cpu_time").status.code(), Some(0));
 }

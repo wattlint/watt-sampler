@@ -16,7 +16,7 @@ It reads the energy counters of the CPU and GPU. It does not estimate: if a mach
 |---|---|---|---|
 | Physical Linux machine, Intel or AMD | whole CPU, GPU | yes | yes |
 | Mac with Apple silicon | your command only | yes | yes |
-| GitHub-hosted runner, other virtual machines | no | yes | rarely |
+| GitHub-hosted runner, other virtual machines | no | yes | [on Arm](SETUP.md#instruction-counts), otherwise rarely |
 
 - **Linux:** needs an Intel CPU (Sandy Bridge or later) or an AMD Zen CPU, and read access to the
   counters, which are root-only by default. See [SETUP.md](SETUP.md#rapl-permissions). The counters
@@ -143,7 +143,8 @@ when neither `pkg` nor `pp0` is measured. The counters update about once per mil
 benchmark that runs for at least 100 ms. GPU energy is integrated from power readings.
 
 On macOS, a child process that ends between two readings is missed. `watt-sampler` compares the CPU
-time it saw with the total, and marks the measurement as not valid if less than 95% is covered.
+time it saw with the total. If less than 95% is covered, `run` marks the measurement as not valid, and
+`compare` and `diff` refuse to compare the energy.
 
 Instructions and cycles count user mode only on Linux, and user and kernel mode on macOS. On Linux
 they are left out if the CPU counted them only part of the time, for example on CPUs with two types
@@ -164,7 +165,8 @@ watt-sampler carbon --input run.json --grid-intensity 400 --embodied 1200000 \
 ```
 
 - **E** is the median energy of the measured domains. It leaves out the rest of the machine (power
-  supply, disks, network) and data center overhead, so the result is a lower bound.
+  supply, disks, network, and on macOS everything but the CPU) and data center overhead, so the result
+  is a lower bound.
 - **I** has no default, because it depends on where and when the electricity is used. Take it from
   your grid operator or a service such as Electricity Maps.
 - **M** is `embodied × duration / lifespan × resource share`. Manufacturers publish the embodied
