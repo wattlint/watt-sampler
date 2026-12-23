@@ -1,0 +1,40 @@
+name: Real hardware
+
+# Needs a self-hosted runner with the label "rapl": a physical Linux machine whose
+# energy counters the runner user can read (see SETUP.md).
+# Started by hand only, so that pull requests never run code on that machine.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: [self-hosted, linux, rapl]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo build --locked --release
+
+      - name: Counters are available
+        run: ./target/release/watt-sampler check-hardware
+
+      - name: A busy CPU uses more energy than an idle one
+        run: |
+          sampler=./target/release/watt-sampler
+          $sampler run --force --iterations 5 --domains pkg -- sleep 2 > idle.json
+          $sampler run --force --iterations 5 --domains pkg -- \
+            timeout --preserve-status -s INT 2 sh -c 'trap "exit 0" INT; while :; do :; done' > busy.json
+          jq '{host, summary}' idle.json busy.json
+          jq -en --slurpfile idle idle.json --slurpfile busy busy.json \
+            '$busy[0].summary.median_pkg_watts > $idle[0].summary.median_pkg_watts'
+
+      - name: The same benchmark twice shows no regression
+        run: |
+          sampler=./target/release/watt-sampler
+          for f in a b; do $sampler run --domains pkg -- sleep 2 > "$f.json"; done
+          $sampler diff --baseline a.json --current b.json --threshold 15 --fail
