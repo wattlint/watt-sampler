@@ -91,3 +91,20 @@ jobs:
           ./watt-sampler-linux-amd64 run -- echo hello > out.json || code=$?
           test "$code" -eq 2
           test ! -s out.json
+
+  # ──────────────────────────────────────────────────────────────
+  # IMPACT FRAMEWORK: computes the same emissions from our manifest
+  # ──────────────────────────────────────────────────────────────
+  impact-framework:
+    name: Agrees with the Impact Framework
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: watt-sampler-linux-amd64
+      - run: npm install -g @grnsft/if@1.1.1
+      - run: |
+          chmod +x watt-sampler-linux-amd64
+          tests/impact_framework.sh ./watt-sampler-linux-amd64
