@@ -31,6 +31,18 @@ sudo chmod a+r /sys/class/powercap/intel-rapl:*/energy_uj
 watt-sampler check-hardware
 ```
 
+## Instruction counts
+
+`watt-sampler` counts instructions and CPU cycles with perf events. Some distributions, such as
+Ubuntu, do not allow that to normal users. The metrics are then missing from the result. To allow it
+until the next reboot:
+
+```bash
+sudo sysctl kernel.perf_event_paranoid=2
+```
+
+Containers and most virtual machines do not support it.
+
 ## GPU support
 
 NVIDIA GPUs require the NVML library (`libnvidia-ml.so`) which is installed with the NVIDIA driver. No additional install needed.

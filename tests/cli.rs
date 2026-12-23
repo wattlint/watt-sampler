@@ -587,7 +587,7 @@ fn counts_instructions_where_supported() {
     };
     let (Some(few), Some(many)) = (count(50_000), count(100_000)) else {
         assert!(
-            std::env::var_os("EXPECT_INSTRUCTIONS").is_none(),
+            std::env::var("EXPECT_INSTRUCTIONS").as_deref() != Ok("1"),
             "no instructions counted"
         );
         return;

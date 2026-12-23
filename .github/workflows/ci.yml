@@ -69,6 +69,13 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Allow counting instructions
+        if: matrix.instructions
+        run: |
+          cat /proc/sys/kernel/perf_event_paranoid
+          ls /sys/bus/event_source/devices
+          sudo sysctl kernel.perf_event_paranoid=2
+
       - name: Run tests
         run: cargo test --locked
 
