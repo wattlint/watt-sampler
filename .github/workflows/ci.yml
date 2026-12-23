@@ -55,6 +55,7 @@ jobs:
           - { os: ubuntu-latest, toolchain: nightly }
           - { os: ubuntu-24.04-arm, toolchain: stable, instructions: true }
           - { os: macos-latest, toolchain: stable }
+          - { os: macos-15-intel, toolchain: stable }
     env:
       EXPECT_INSTRUCTIONS: ${{ matrix.instructions && '1' }}
     steps:

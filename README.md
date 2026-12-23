@@ -39,7 +39,7 @@ physical Linux machine yet. If you try it, please
 | CPU time | `cpu_time` | Work summed over all cores |
 | Busy cores | `busy_cores` | CPU time / duration: how well a program uses several cores |
 | Instructions, CPU cycles | `instructions`, `cycles` | Amount of work. Varies much less between runs than time or energy |
-| Peak memory | `peak_memory` | Resident memory of the largest process |
+| Peak memory | `peak_memory` | Resident memory of the largest process. On Linux never below a few MB, which is the size of `watt-sampler` itself |
 | Disk reads and writes | `disk_read`, `disk_written` | Bytes that reached the disk, not the cache |
 | Context switches | `context_switches` | Many of them can mean lock contention or polling |
 | CPU wakeups | `wakeups` | How often the program woke an idle CPU, for example by polling (macOS only) |
