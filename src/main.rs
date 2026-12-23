@@ -1,21 +1,29 @@
 mod amd_rapl;
 mod carbon;
+mod child;
 mod diff;
 mod gpu;
+mod metrics;
 mod normalizer;
+#[cfg_attr(target_os = "macos", path = "observer_macos.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "observer_linux.rs")]
+mod observer;
 mod rapl;
 mod report;
 mod runner;
+mod stats;
 
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context};
+use clap::{Args, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
     name = "watt-sampler",
     version,
-    about = "Energy measurement CLI using hardware performance counters"
+    about = "Measure the energy and resources that a command uses"
 )]
 struct Cli {
     /// Read counters from this directory instead of /sys (for tests)
@@ -26,29 +34,77 @@ struct Cli {
     command: Commands,
 }
 
+/// How to measure
+#[derive(Args)]
+struct MeasureArgs {
+    /// Number of measured runs
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+    iterations: u32,
+
+    /// Runs before that, which are discarded
+    #[arg(long, default_value_t = 2)]
+    warmup: u32,
+
+    /// Energy to measure: pkg, pp0, dram, psys, gpu (comma-separated), process (macOS), or none
+    #[arg(long, default_value = runner::DEFAULT_DOMAINS)]
+    domains: String,
+
+    /// Seconds to wait before each run, so that the CPU cools down
+    #[arg(long, default_value = "0", value_parser = not_negative)]
+    pause: f64,
+
+    /// Do not pin the benchmark to one CPU (use for multi-threaded benchmarks)
+    #[arg(long)]
+    no_affinity: bool,
+}
+
+impl MeasureArgs {
+    fn config(self, sysfs: PathBuf) -> anyhow::Result<runner::RunConfig> {
+        Ok(runner::RunConfig {
+            iterations: self.iterations,
+            warmup: self.warmup,
+            domains: self.domains.split(',').map(|d| d.trim().into()).collect(),
+            no_affinity: self.no_affinity,
+            pause: Duration::try_from_secs_f64(self.pause).context("--pause is too long")?,
+            sysfs,
+        })
+    }
+}
+
+/// When to report a regression
+#[derive(Args)]
+struct GateArgs {
+    /// Regression threshold in percent
+    #[arg(long, default_value_t = 10.0, value_parser = not_negative)]
+    threshold: f64,
+
+    /// Metric that decides about a regression [default: energy, or cpu_time if not measured]
+    #[arg(long, value_parser = gate_metric)]
+    metric: Option<&'static metrics::Metric>,
+
+    /// Exit 1 if regression detected
+    #[arg(long)]
+    fail: bool,
+}
+
+fn gate_metric(key: &str) -> Result<&'static metrics::Metric, String> {
+    let gates = || metrics::METRICS.iter().filter(|m| m.less_is_better);
+    gates().find(|m| m.key == key).ok_or_else(|| {
+        let keys: Vec<_> = gates().map(|m| m.key).collect();
+        format!("expected one of {}", keys.join(", "))
+    })
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Run a benchmark and measure energy consumption
+    /// Run a benchmark and measure its energy and resources
     Run {
-        /// Number of measurement iterations
-        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
-        iterations: u32,
-
-        /// Warmup iterations to discard
-        #[arg(long, default_value_t = 2)]
-        warmup: u32,
-
-        /// Domains to measure: pkg, pp0, dram, psys, gpu (comma-separated)
-        #[arg(long, default_value = "pkg,gpu")]
-        domains: String,
+        #[command(flatten)]
+        measure: MeasureArgs,
 
         /// Output format
         #[arg(long, default_value = "json", value_parser = ["json", "human"])]
         output: String,
-
-        /// Do not pin the benchmark to one CPU (use for multi-threaded benchmarks)
-        #[arg(long)]
-        no_affinity: bool,
 
         /// Exit 0 even if the measurement is not valid
         #[arg(long)]
@@ -57,6 +113,35 @@ enum Commands {
         /// Command to benchmark
         #[arg(last = true)]
         command: Vec<String>,
+    },
+
+    /// Measure two commands in turns and compare them
+    Compare {
+        /// Command to compare with, quoted as one argument
+        #[arg(long)]
+        baseline: String,
+
+        /// Command to check, quoted as one argument
+        #[arg(long)]
+        current: String,
+
+        /// Directory to run the baseline in
+        #[arg(long)]
+        baseline_dir: Option<PathBuf>,
+
+        /// Directory to run the current command in
+        #[arg(long)]
+        current_dir: Option<PathBuf>,
+
+        #[command(flatten)]
+        measure: MeasureArgs,
+
+        #[command(flatten)]
+        gate: GateArgs,
+
+        /// Output format; "json" also contains all measurements
+        #[arg(long, default_value = "human", value_parser = ["human", "json", "markdown"])]
+        output: String,
     },
 
     /// Compare two measurement JSON files
@@ -69,17 +154,12 @@ enum Commands {
         #[arg(long)]
         current: String,
 
-        /// Regression threshold percentage
-        #[arg(long, default_value_t = 10.0)]
-        threshold: f64,
+        #[command(flatten)]
+        gate: GateArgs,
 
-        /// Output format: human, json, markdown
+        /// Output format
         #[arg(long, default_value = "human", value_parser = ["human", "json", "markdown"])]
         output: String,
-
-        /// Exit 1 if regression detected
-        #[arg(long)]
-        fail: bool,
     },
 
     /// Convert a measurement to carbon emissions, following the SCI specification
@@ -148,34 +228,35 @@ fn main() {
     let cli = Cli::parse();
 
     let sysfs = cli.sysfs_root;
-    let exit_code = match cli.command {
+    let result = match cli.command {
         Commands::Run {
-            iterations,
-            warmup,
-            domains,
+            measure,
             output,
-            no_affinity,
             force,
             command,
-        } => cmd_run(
-            &command,
+        } => cmd_run(command, &output, force, measure, sysfs),
+        Commands::Compare {
+            baseline,
+            current,
+            baseline_dir,
+            current_dir,
+            measure,
+            gate,
+            output,
+        } => cmd_compare(
+            (&baseline, baseline_dir),
+            (&current, current_dir),
             &output,
-            force,
-            runner::RunConfig {
-                iterations,
-                warmup,
-                domains: domains.split(',').map(|d| d.trim().to_string()).collect(),
-                no_affinity,
-                sysfs,
-            },
+            measure,
+            &gate,
+            sysfs,
         ),
         Commands::Diff {
             baseline,
             current,
-            threshold,
+            gate,
             output,
-            fail,
-        } => cmd_diff(&baseline, &current, threshold, &output, fail),
+        } => cmd_diff(&baseline, &current, &output, &gate),
         Commands::Carbon {
             input,
             grid_intensity,
@@ -200,77 +281,81 @@ fn main() {
         Commands::CheckHardware => cmd_check_hardware(&sysfs),
     };
 
-    process::exit(exit_code);
+    process::exit(result.unwrap_or_else(|e| {
+        eprintln!("Error: {e:#}");
+        2
+    }));
 }
 
-fn cmd_run(command: &[String], output: &str, force: bool, config: runner::RunConfig) -> i32 {
+fn cmd_run(
+    command: Vec<String>,
+    output: &str,
+    force: bool,
+    measure: MeasureArgs,
+    sysfs: PathBuf,
+) -> anyhow::Result<i32> {
     if command.is_empty() {
-        eprintln!("Error: no command specified. Usage: watt-sampler run -- <COMMAND> [ARGS...]");
-        return 2;
+        bail!("no command specified. Usage: watt-sampler run -- <COMMAND> [ARGS...]");
     }
+    let benchmark = runner::Benchmark { command, dir: None };
+    let result = runner::run(&benchmark, &measure.config(sysfs)?)?;
+    match output {
+        "human" => print!("{}", report::run_to_human(&result)),
+        _ => println!("{}", serde_json::to_string_pretty(&result)?),
+    }
+    for w in &result.summary.warnings {
+        eprintln!("Warning: {w}");
+    }
+    if !result.summary.valid && !force {
+        eprintln!("The measurement is not valid. Use --force to accept it.");
+        return Ok(1);
+    }
+    Ok(0)
+}
 
-    match runner::run(command, &config) {
-        Ok(result) => {
-            let valid = result.summary.valid;
-
-            match output {
-                "human" => print_human(&result),
-                _ => {
-                    let json = report::to_json(&result);
-                    if !json.is_empty() {
-                        println!("{}", json);
-                    }
-                }
-            }
-
-            for w in &result.summary.warnings {
-                eprintln!("Warning: {w}");
-            }
-
-            if !valid && !force {
-                eprintln!("The measurement is not valid. Use --force to accept it.");
-                1
-            } else {
-                0
-            }
+fn cmd_compare(
+    baseline: (&str, Option<PathBuf>),
+    current: (&str, Option<PathBuf>),
+    output: &str,
+    measure: MeasureArgs,
+    gate: &GateArgs,
+    sysfs: PathBuf,
+) -> anyhow::Result<i32> {
+    let parse = |name: &str, (line, dir): (&str, Option<PathBuf>)| {
+        let command = shell_words::split(line).with_context(|| format!("cannot parse --{name}"))?;
+        if command.is_empty() {
+            bail!("--{name} is empty");
         }
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            2
+        Ok(runner::Benchmark { command, dir })
+    };
+    let (baseline, current) = (parse("baseline", baseline)?, parse("current", current)?);
+    let (before, after) = runner::compare(&baseline, &current, &measure.config(sysfs)?)?;
+    let result = diff::diff(&before, &after, gate.threshold, gate.metric)?;
+
+    if output == "json" {
+        let all = serde_json::json!({ "baseline": before, "current": after, "diff": result });
+        println!("{}", serde_json::to_string_pretty(&all)?);
+    } else {
+        print_diff(&result, output)?;
+    }
+    for (name, run) in [("baseline", &before), ("current", &after)] {
+        for w in &run.summary.warnings {
+            eprintln!("Warning ({name}): {w}");
         }
     }
+    Ok(gate.exit_code(&result))
 }
 
 fn cmd_diff(
     baseline_path: &str,
     current_path: &str,
-    threshold: f64,
     output: &str,
-    fail: bool,
-) -> i32 {
-    let baseline: runner::RunResult = match read_json(baseline_path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error reading baseline: {}", e);
-            return 2;
-        }
-    };
+    gate: &GateArgs,
+) -> anyhow::Result<i32> {
+    let baseline: runner::RunResult = read_json(baseline_path)?;
+    let current: runner::RunResult = read_json(current_path)?;
+    let result = diff::diff(&baseline, &current, gate.threshold, gate.metric)?;
 
-    let current: runner::RunResult = match read_json(current_path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error reading current: {}", e);
-            return 2;
-        }
-    };
-
-    let result = match diff::diff(&baseline, &current, threshold) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            return 2;
-        }
-    };
     if baseline.host.cpu_model != current.host.cpu_model {
         eprintln!(
             "Warning: the runs used different CPUs ({} and {})",
@@ -280,48 +365,41 @@ fn cmd_diff(
     if !baseline.summary.valid || !current.summary.valid {
         eprintln!("Warning: at least one of the runs is marked as not valid");
     }
+    print_diff(&result, output)?;
+    Ok(gate.exit_code(&result))
+}
 
+fn print_diff(result: &diff::DiffResult, output: &str) -> anyhow::Result<()> {
     match output {
-        "json" => println!("{}", report::diff_to_json(&result)),
-        "markdown" => print!("{}", report::diff_to_markdown(&result)),
-        _ => print!("{}", report::diff_to_human(&result)),
+        "json" => println!("{}", serde_json::to_string_pretty(result)?),
+        "markdown" => print!("{}", report::diff_to_markdown(result)),
+        _ => print!("{}", report::diff_to_human(result)),
     }
+    Ok(())
+}
 
-    if fail && result.regression {
-        1
-    } else {
-        0
+impl GateArgs {
+    fn exit_code(&self, result: &diff::DiffResult) -> i32 {
+        (self.fail && result.regression).into()
     }
 }
 
-fn cmd_carbon(input: &str, output: &str, config: carbon::CarbonConfig) -> i32 {
-    let run: runner::RunResult = match read_json(input) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error reading {input}: {e}");
-            return 2;
-        }
-    };
-    let result = match carbon::carbon(&run, &config) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            return 2;
-        }
-    };
+fn cmd_carbon(input: &str, output: &str, config: carbon::CarbonConfig) -> anyhow::Result<i32> {
+    let run: runner::RunResult = read_json(input)?;
+    let result = carbon::carbon(&run, &config)?;
     if !run.summary.valid {
         eprintln!("Warning: the run is marked as not valid");
     }
 
     match output {
-        "json" => println!("{}", serde_json::to_string_pretty(&result).unwrap()),
+        "json" => println!("{}", serde_json::to_string_pretty(&result)?),
         "manifest" => print!("{}", carbon::to_manifest(&run, &result, &config)),
         _ => print!("{}", carbon::to_human(&result)),
     }
-    0
+    Ok(0)
 }
 
-fn cmd_check_hardware(sysfs: &Path) -> i32 {
+fn cmd_check_hardware(sysfs: &Path) -> anyhow::Result<i32> {
     let rapl = rapl::Rapl::discover(sysfs);
     let gpus = gpu::detect_gpus(sysfs);
 
@@ -333,59 +411,23 @@ fn cmd_check_hardware(sysfs: &Path) -> i32 {
             break;
         }
     }
-    let available = (!rapl.zones.is_empty() && readable) || !gpus.is_empty();
+    let process_energy = observer::measures_energy();
+    let available = (!rapl.zones.is_empty() && readable) || !gpus.is_empty() || process_energy;
 
     let info = serde_json::json!({
         "rapl_method": rapl.method,
         "rapl_domains": rapl.domains(),
         "rapl_readable": !rapl.zones.is_empty() && readable,
         "gpu": gpus,
+        "process_energy": process_energy,
         "available": available,
     });
 
-    println!("{}", serde_json::to_string_pretty(&info).unwrap());
-
-    if available {
-        0
-    } else {
-        2
-    }
+    println!("{}", serde_json::to_string_pretty(&info)?);
+    Ok(if available { 0 } else { 2 })
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> anyhow::Result<T> {
-    let data = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&data)?)
-}
-
-fn print_human(result: &runner::RunResult) {
-    let s = &result.summary;
-    println!("\nWattLint Sampler Results");
-    println!("───────────────────────");
-    println!("Command:   {}", result.benchmark.command);
-    println!(
-        "Iterations: {} (+ {} warmup)",
-        result.benchmark.iterations_requested, result.benchmark.warmup_iters
-    );
-    println!("RAPL:      {}", result.host.rapl_method);
-    println!();
-    println!("Median total energy: {:.1} J", s.median_total_joules);
-    println!(
-        "P5–P95 range:        {:.1}–{:.1} J",
-        s.p5_total_joules, s.p95_total_joules
-    );
-    if let Some(pkg) = s.median_pkg_watts {
-        println!("Median CPU power:    {:.1} W", pkg);
-    }
-    if let Some(ees) = s.ees {
-        println!("EES:                 {:.2}", ees);
-    }
-    println!("Noise:               {:.1}%", s.noise_pct);
-    println!("Valid:               {}", s.valid);
-
-    if !s.warnings.is_empty() {
-        println!("\nWarnings:");
-        for w in &s.warnings {
-            println!("  ⚠ {}", w);
-        }
-    }
+    let data = std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
+    serde_json::from_str(&data).with_context(|| format!("{path} is not a measurement"))
 }

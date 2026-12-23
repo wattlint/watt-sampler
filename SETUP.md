@@ -15,17 +15,9 @@ cargo build --release
 ./target/release/watt-sampler check-hardware
 ```
 
-## Docker (for macOS development)
+## macOS
 
-```bash
-# Build in Linux container
-docker run --rm -v $(pwd):/app -w /app rust:latest cargo build --release
-
-# Run tests
-docker run --rm -v $(pwd):/app -w /app rust:latest cargo test
-
-# There are no energy counters in Docker on macOS. The tests use simulated ones.
-```
+Nothing to set up. A binary downloaded with a browser is blocked by macOS because it is not notarized; allow it with `xattr -d com.apple.quarantine watt-sampler-macos-arm64`, or build from source.
 
 ## RAPL permissions
 

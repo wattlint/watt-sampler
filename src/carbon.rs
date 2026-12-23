@@ -35,10 +35,9 @@ pub struct CarbonResult {
 }
 
 pub fn carbon(run: &RunResult, config: &CarbonConfig) -> Result<CarbonResult> {
-    let joules = run.summary.median_total_joules;
-    if joules <= 0.0 {
+    let Some(joules) = run.summary.median_total_joules.filter(|j| *j > 0.0) else {
         bail!("the run contains no energy reading");
-    }
+    };
     let unit = &config.functional_unit;
     if unit.is_empty()
         || !unit
