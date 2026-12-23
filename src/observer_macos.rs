@@ -139,7 +139,7 @@ impl Observer {
         if coverage >= ProcessEnergy::MIN_COVERAGE {
             resources.disk_read_bytes = Some(sum(|u| u.diskio_bytesread));
             resources.disk_written_bytes = Some(sum(|u| u.diskio_byteswritten));
-            // Virtual machines report zero.
+            // Zero means that the system does not count them.
             resources.instructions = Some(sum(|u| u.instructions)).filter(|&n| n > 0);
             resources.cycles = Some(sum(|u| u.cycles)).filter(|&n| n > 0);
         }

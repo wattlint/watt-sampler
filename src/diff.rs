@@ -1,4 +1,4 @@
-use crate::metrics::{Metric, METRICS};
+use crate::metrics::{Metric, ProcessEnergy, METRICS};
 use crate::runner::{Measurement, RunResult};
 use crate::{metrics, normalizer, stats};
 use anyhow::{bail, Result};
@@ -96,6 +96,18 @@ pub fn diff(
         let values = metric.values(runs);
         if values.len() != runs.len() || !median(&values).is_some_and(|m| m > 0.0) {
             bail!("the {name} run contains no {} reading", metric.key);
+        }
+        let covered = |m: &Measurement| m.process_coverage.unwrap_or(1.0);
+        if metric.key == "energy"
+            && runs
+                .iter()
+                .any(|m| covered(m) < ProcessEnergy::MIN_COVERAGE)
+        {
+            bail!(
+                "the energy of the {name} run is incomplete, because macOS does not report the \
+                 energy of child processes that end within milliseconds; measure the program itself, \
+                 or use --metric cpu_time"
+            );
         }
     }
 

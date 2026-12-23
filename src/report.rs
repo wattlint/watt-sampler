@@ -70,7 +70,7 @@ pub fn diff_to_human(result: &DiffResult) -> String {
 pub fn diff_to_markdown(result: &DiffResult) -> String {
     let mut out = String::from("<!-- wattlint-report -->\n## ⚡ WattLint Energy Report\n\n");
     if result.baseline_joules.is_none() {
-        out.push_str("Energy was not measured, because this machine has no energy counters.\n\n");
+        out.push_str("Energy was not measured.\n\n");
     }
     out.push_str("| Median | Baseline | This PR | Δ | |\n|---|---|---|---|---|\n");
     for row in rows(result) {

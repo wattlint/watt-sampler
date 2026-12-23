@@ -33,7 +33,6 @@ pub struct ProcessEnergy {
     pub coverage: f64,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl ProcessEnergy {
     /// Below this share of the CPU time, the per-process values are too incomplete to use.
     pub const MIN_COVERAGE: f64 = 0.95;
