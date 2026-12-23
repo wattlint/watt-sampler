@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -66,6 +69,7 @@ jobs:
   # NO COUNTERS: GitHub-hosted runners are VMs without RAPL, so the
   # sampler must refuse to report a measurement here.
   # tests/cli.rs covers measuring, with simulated counters.
+  # hardware.yml measures on a real machine.
   # ──────────────────────────────────────────────────────────────
   no-counters:
     name: Fails without counters
@@ -87,64 +91,3 @@ jobs:
           ./watt-sampler-linux-amd64 run -- echo hello > out.json || code=$?
           test "$code" -eq 2
           test ! -s out.json
-
-  # ──────────────────────────────────────────────────────────────
-  # RAPL: test on self-hosted runner with real RAPL
-  # Requires a self-hosted runner with labels [self-hosted, linux, x64]
-  # ──────────────────────────────────────────────────────────────
-  # rapl-test:
-  #   name: RAPL Integration (self-hosted)
-  #   runs-on: [self-hosted, linux, x64]
-  #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-  #   needs: [lint, test]
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #
-  #     - name: Install Rust
-  #       uses: dtolnay/rust-toolchain@stable
-  #
-  #     - uses: Swatinem/rust-cache@v2
-  #
-  #     - name: Build release
-  #       run: cargo build --release
-  #
-  #     - name: check-hardware detects RAPL
-  #       run: |
-  #         OUTPUT=$(./target/release/watt-sampler check-hardware)
-  #         echo "$OUTPUT"
-  #
-  #         METHOD=$(echo "$OUTPUT" | jq -r '.rapl_method')
-  #         if [ "$METHOD" = "none" ]; then
-  #           echo "::error::RAPL not detected on self-hosted runner (got 'none')"
-  #           exit 1
-  #         fi
-  #
-  #         echo "RAPL method: $METHOD"
-  #
-  #     - name: run produces real energy readings
-  #       run: |
-  #         OUTPUT=$(./target/release/watt-sampler run --iterations 5 --warmup 1 -- sleep 0.5)
-  #         echo "$OUTPUT"
-  #
-  #         PKG=$(echo "$OUTPUT" | jq '.summary.median_total_joules')
-  #         if [ "$PKG" = "0" ] || [ "$PKG" = "null" ]; then
-  #           echo "::error::Energy reading is $PKG — RAPL not working"
-  #           exit 1
-  #         fi
-  #
-  #         echo "Energy reading: ${PKG} J"
-  #
-  #     - name: diff detects no regression on same command
-  #       run: |
-  #         ./target/release/watt-sampler run --iterations 5 --warmup 1 -- sleep 0.5 2>/dev/null > a.json
-  #         ./target/release/watt-sampler run --iterations 5 --warmup 1 -- sleep 0.5 2>/dev/null > b.json
-  #         ./target/release/watt-sampler diff --baseline a.json --current b.json --threshold 10 --fail
-  #
-  #     - name: overflow handling stress test
-  #       run: |
-  #         OUTPUT=$(./target/release/watt-sampler run --iterations 3 --warmup 0 -- sleep 1 2>/dev/null)
-  #         NEGATIVE=$(echo "$OUTPUT" | jq '[.measurements[].energy.total_joules] | map(select(. < 0)) | length')
-  #         if [ "$NEGATIVE" != "0" ]; then
-  #           echo "::error::Found negative energy readings"
-  #           exit 1
-  #         fi
