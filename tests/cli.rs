@@ -278,6 +278,7 @@ fn stdout_holds_only_json() {
     assert!(stderr(&out).contains("from-child"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pins_by_default_only() {
     let _guard = serial();
@@ -417,4 +418,254 @@ fn carbon_rejects_missing_or_impossible_inputs() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty());
     }
+}
+
+/// The saved run with other energy values, one per iteration.
+fn saved_run_with(joules: &[f64]) -> Value {
+    let mut run: Value = serde_json::from_str(&fs::read_to_string(SAVED_RUN).unwrap()).unwrap();
+    let template = run["measurements"][0].clone();
+    let measurements = joules.iter().map(|j| {
+        let mut m = template.clone();
+        m["energy"]["pkg_joules"] = (*j).into();
+        m["energy"]["total_joules"] = (*j).into();
+        m
+    });
+    run["measurements"] = measurements.collect();
+    run
+}
+
+#[test]
+fn a_regression_has_to_be_larger_than_the_noise() {
+    let dir = FakeSysfs::new();
+    let steady = [10.0, 10.1, 9.9, 10.0, 10.2, 9.8, 10.1];
+    let scattered = [8.0, 14.0, 9.0, 13.0, 9.5, 12.0, 11.5];
+    let verdict = |before: &[f64], after: &[f64]| {
+        let save = |name: &str, joules| {
+            let path = dir.write(name, &saved_run_with(joules).to_string());
+            path.to_str().unwrap().to_string()
+        };
+        let (b, c) = (save("b.json", before), save("c.json", after));
+        let args = ["diff", "--baseline", &b, "--current", &c, "--fail"];
+        let out = dir.sampler(&[&args[..], &["--output", "json"]].concat());
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["regression"], out.status.code() == Some(1));
+        result["verdict"].as_str().unwrap().to_string()
+    };
+    let plus = |pct: f64| steady.map(|j| j * (1.0 + pct / 100.0));
+
+    assert_eq!(verdict(&steady, &plus(20.0)), "regression");
+    assert_eq!(verdict(&steady, &plus(5.0)), "within_threshold");
+    assert_eq!(verdict(&steady, &plus(-20.0)), "improvement");
+    assert_eq!(verdict(&steady, &scattered), "inconclusive");
+    // Three runs are too few for the test, so the threshold decides alone.
+    assert_eq!(verdict(&steady[..3], &scattered[1..4]), "regression");
+}
+
+fn resources(args: &[&str]) -> Value {
+    let start = ["run", "--domains", "none", "--force", "--warmup", "0"];
+    let out = sampler(
+        Path::new("/nonexistent"),
+        &[&start[..], &["--"], args].concat(),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn without_energy_counters_only_resources_are_reported() {
+    let _guard = serial();
+    let busy = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
+    let result = resources(&["sh", "-c", busy]);
+    assert!(result["summary"]["median_total_joules"].is_null());
+    assert!(result["measurements"][0]["energy"]["total_joules"].is_null());
+    assert_eq!(
+        result["benchmark"]["domains_measured"],
+        Value::Array(vec![])
+    );
+    let medians = &result["summary"]["medians"];
+    assert!(medians["energy"].is_null());
+    let cores = medians["busy_cores"].as_f64().unwrap();
+    assert!((0.5..1.1).contains(&cores), "{cores}");
+
+    let idle = resources(&["sleep", "0.3"]);
+    let cores = idle["summary"]["medians"]["busy_cores"].as_f64().unwrap();
+    assert!(cores < 0.2, "{cores}");
+
+    // An energy run cannot be compared with one that has none.
+    let dir = FakeSysfs::new();
+    let path = dir.write("none.json", &result.to_string());
+    let out = dir.sampler(&[
+        "diff",
+        "--baseline",
+        SAVED_RUN,
+        "--current",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("pkg and none"));
+}
+
+#[test]
+fn child_processes_count_towards_memory_and_cpu_time() {
+    let _guard = serial();
+    let copy = "dd if=/dev/zero of=/dev/null bs=67108864 count=8 2>/dev/null; true";
+    let result = resources(&["sh", "-c", copy]);
+    let medians = &result["summary"]["medians"];
+    let memory = medians["peak_memory"].as_f64().unwrap();
+    assert!((64e6..90e6).contains(&memory), "{memory}");
+    assert!(medians["cpu_time"].as_f64().unwrap() > 0.01);
+}
+
+#[test]
+fn compare_takes_turns_and_detects_a_regression() {
+    let _guard = serial();
+    let sys = FakeSysfs::new().zone("0", "package-0", 10);
+    let log = sys.root.join("log");
+    for dir in ["old", "new"] {
+        let script = format!("basename \"$PWD\" >> {}; sleep 0.02\n", log.display());
+        sys.write(&format!("{dir}/bench.sh"), &script);
+    }
+    let old = sys.root.join("old").display().to_string();
+    let new = sys.root.join("new").display().to_string();
+    let compare = |extra: &[&str]| {
+        let args = ["compare", "--domains", "pkg", "--iterations", "5", "--fail"];
+        sys.sampler(&[&args[..], &["--output", "json"], extra].concat())
+    };
+
+    let command = ["--baseline", "sh bench.sh", "--current", "sh bench.sh"];
+    let dirs = ["--baseline-dir", &old, "--current-dir", &new];
+    let out = compare(&[&command[..], &dirs[..]].concat());
+    assert!(!out.stdout.is_empty(), "{}", stderr(&out));
+    let order = fs::read_to_string(&log).unwrap();
+    let order: Vec<&str> = order.lines().collect();
+    assert_eq!(order.len(), 14);
+    for pair in order.chunks(2) {
+        assert!(pair.contains(&"old") && pair.contains(&"new"), "{order:?}");
+    }
+
+    let out = compare(&["--baseline", "sleep 0.1", "--current", "sleep '0.2'"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["diff"]["verdict"], "regression");
+    assert_eq!(result["diff"]["metric"], "energy");
+    assert!(result["diff"]["p_value"].as_f64().unwrap() < 0.01);
+    assert_eq!(result["baseline"]["measurements"][4]["iteration"], 5);
+    assert_eq!(result["current"]["benchmark"]["command"], "sleep 0.2");
+}
+
+#[test]
+fn compare_rejects_bad_arguments() {
+    for (baseline, current, extra) in [
+        ("true", "", &[][..]),
+        ("true", "echo 'unclosed", &[]),
+        ("true", "true", &["--metric", "busy_cores"]),
+        ("true", "true", &["--domains", "none,pkg"]),
+        ("true", "true", &["--pause", "-1"]),
+        ("true", "true", &["--current-dir", "/nonexistent"]),
+    ] {
+        let mut args = vec!["compare", "--domains", "none"];
+        if extra.contains(&"--domains") {
+            args.truncate(1);
+        }
+        args.extend(["--baseline", baseline, "--current", current]);
+        args.extend(extra);
+        let out = sampler(Path::new("/nonexistent"), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warns_about_threads_that_share_one_cpu() {
+    let _guard = serial();
+    let threaded = env!("CARGO_BIN_EXE_watt-sampler");
+    let warned = |extra: &[&str], benchmark: &[&str]| {
+        let start = ["run", "--domains", "none", "--force", "--iterations", "1"];
+        let args = [&start[..], extra, &["--"], benchmark].concat();
+        stderr(&sampler(Path::new("/nonexistent"), &args)).contains("pinned to one CPU")
+    };
+    // watt-sampler has a second thread that polls while the inner benchmark runs.
+    let inner = [
+        "run",
+        "--domains",
+        "none",
+        "--iterations",
+        "1",
+        "--no-affinity",
+    ];
+    let benchmark = [&[threaded], &inner[..], &["--", "sleep", "0.4"]].concat();
+    assert!(warned(&[], &benchmark));
+    assert!(!warned(&["--no-affinity"], &benchmark));
+    assert!(!warned(&[], &["sleep", "0.4"]));
+}
+
+/// Counting needs a CPU and a kernel that allow it, so CI sets this only where they do.
+#[test]
+fn counts_instructions_where_supported() {
+    let _guard = serial();
+    let count = |steps: u32| {
+        let script = format!("i=0; while [ $i -lt {steps} ]; do i=$((i+1)); done");
+        // In a child process, to check that those are included.
+        let result = resources(&["sh", "-c", &format!("(sh -c '{script}'); true")]);
+        result["summary"]["medians"]["instructions"].as_f64()
+    };
+    let (Some(few), Some(many)) = (count(50_000), count(100_000)) else {
+        assert!(
+            std::env::var("EXPECT_INSTRUCTIONS").as_deref() != Ok("1"),
+            "no instructions counted"
+        );
+        return;
+    };
+    assert!((1.7..2.1).contains(&(many / few)), "{few} {many}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_measures_the_energy_of_the_benchmark_and_its_children() {
+    let _guard = serial();
+    let hardware = sampler(Path::new("/nonexistent"), &["check-hardware"]);
+    let info: Value = serde_json::from_slice(&hardware.stdout).unwrap();
+    let run = |script: &str| {
+        let args = ["run", "--force", "--warmup", "0", "--", "sh", "-c"];
+        sampler(Path::new("/nonexistent"), &[&args[..], &[script]].concat())
+    };
+    if info["process_energy"] == false {
+        // Virtual machines, such as GitHub-hosted runners.
+        let out = run("true");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).contains("no energy counters available"));
+        return;
+    }
+
+    let joules = |script: &str| {
+        let out = run(script);
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let joules = result["summary"]["median_total_joules"].as_f64().unwrap();
+        (joules, stderr(&out))
+    };
+    let busy = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
+    let (direct, _) = joules(busy);
+    let (child, _) = joules(&format!("(sh -c '{busy}'); true"));
+    let (idle, _) = joules("sleep 0.3");
+    assert!(direct > 0.01 && child > direct * 0.5, "{direct} {child}");
+    assert!(idle < direct * 0.2, "{idle} {direct}");
+
+    let many = "i=0; while [ $i -lt 100 ]; do /usr/bin/true; i=$((i+1)); done";
+    let (_, warnings) = joules(many);
+    assert!(
+        warnings.contains("of the CPU time is covered"),
+        "{warnings}"
+    );
+    let command = format!("sh -c '{many}'");
+    let compare = |metric: &str| {
+        let start = ["compare", "--iterations", "4", "--metric", metric];
+        let commands = ["--baseline", &command, "--current", &command];
+        let args = [&start[..], &commands[..]].concat();
+        sampler(Path::new("/nonexistent"), &args)
+    };
+    let out = compare("energy");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("incomplete"), "{}", stderr(&out));
+    assert_eq!(compare("cpu_time").status.code(), Some(0));
 }

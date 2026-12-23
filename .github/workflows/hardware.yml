@@ -38,3 +38,10 @@ jobs:
           sampler=./target/release/watt-sampler
           for f in a b; do $sampler run --domains pkg -- sleep 2 > "$f.json"; done
           $sampler diff --baseline a.json --current b.json --threshold 15 --fail
+
+      - name: compare tells a busy CPU from an idle one
+        run: |
+          ./target/release/watt-sampler compare --domains pkg --iterations 5 \
+            --baseline 'sleep 1' --current 'timeout --preserve-status -s INT 1 sh -c "trap \"exit 0\" INT; while :; do :; done"' \
+            --output json | tee compare.json | jq .diff
+          jq -e '.diff.verdict == "regression"' compare.json

@@ -9,6 +9,10 @@ on:
     - cron: '17 4 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -37,14 +41,23 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
   # ──────────────────────────────────────────────────────────────
-  # TEST: unit tests on stable + nightly
+  # TEST: Linux on stable + nightly, macOS, and Linux on Arm, where
+  # GitHub's runners can count instructions
   # ──────────────────────────────────────────────────────────────
   test:
-    name: Test (${{ matrix.toolchain }})
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }}, ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        toolchain: [stable, nightly]
+        include:
+          - { os: ubuntu-latest, toolchain: stable }
+          - { os: ubuntu-latest, toolchain: nightly }
+          - { os: ubuntu-24.04-arm, toolchain: stable, instructions: true }
+          - { os: macos-15, toolchain: stable }
+          - { os: macos-15-intel, toolchain: stable }
+    env:
+      EXPECT_INSTRUCTIONS: ${{ matrix.instructions && '1' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -52,8 +65,21 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.toolchain }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      # The lint job does not see the code for macOS.
+      - name: Clippy
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Allow counting instructions
+        if: matrix.instructions
+        run: |
+          cat /proc/sys/kernel/perf_event_paranoid
+          ls /sys/bus/event_source/devices
+          sudo sysctl kernel.perf_event_paranoid=2
 
       - name: Run tests
         run: cargo test --locked
@@ -91,6 +117,15 @@ jobs:
           ./watt-sampler-linux-amd64 run -- echo hello > out.json || code=$?
           test "$code" -eq 2
           test ! -s out.json
+
+      - name: Other metrics are measured without counters
+        run: |
+          ./watt-sampler-linux-amd64 compare --domains none \
+            --baseline 'sha256sum watt-sampler-linux-amd64' \
+            --current 'sh -c "for i in 1 2 3 4 5 6 7 8 9; do sha256sum watt-sampler-linux-amd64; done"' \
+            --output json > out.json
+          jq '.diff | del(.domains)' out.json
+          jq -e '.diff | .metric == "cpu_time" and .verdict == "regression" and .baseline_joules == null' out.json
 
   # ──────────────────────────────────────────────────────────────
   # IMPACT FRAMEWORK: computes the same emissions from our manifest

@@ -35,10 +35,9 @@ pub struct CarbonResult {
 }
 
 pub fn carbon(run: &RunResult, config: &CarbonConfig) -> Result<CarbonResult> {
-    let joules = run.summary.median_total_joules;
-    if joules <= 0.0 {
+    let Some(joules) = run.summary.median_total_joules.filter(|j| *j > 0.0) else {
         bail!("the run contains no energy reading");
-    }
+    };
     let unit = &config.functional_unit;
     if unit.is_empty()
         || !unit
@@ -76,9 +75,9 @@ pub fn to_human(r: &CarbonResult) -> String {
     let mut out = format!(
         "\nWattLint Carbon\n\
          ───────────────\n\
-         Energy:       {:.1} J ({})\n\
+         Energy:       {} ({})\n\
          Electricity:  {} at {} gCO2eq/kWh\n",
-        r.energy_kwh * JOULES_PER_KWH,
+        crate::metrics::joules(r.energy_kwh * JOULES_PER_KWH),
         r.domains_measured.join(", "),
         grams(r.operational_gco2eq),
         r.grid_intensity_gco2eq_per_kwh,

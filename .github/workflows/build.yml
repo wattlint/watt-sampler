@@ -9,15 +9,21 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.artifact }}
-    # The oldest available image, so the binaries also run on older distributions (glibc 2.35).
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
+          # The oldest available Ubuntu, so the binaries also run on older distributions (glibc 2.35).
           - target: x86_64-unknown-linux-gnu
             artifact: watt-sampler-linux-amd64
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             artifact: watt-sampler-linux-arm64
+            os: ubuntu-22.04
+          - target: aarch64-apple-darwin
+            artifact: watt-sampler-macos-arm64
+            # Cross-compiled, because GitHub is often short of Arm Macs.
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -43,7 +49,7 @@ jobs:
       - name: Prepare artifact
         run: |
           cp target/${{ matrix.target }}/release/watt-sampler ${{ matrix.artifact }}
-          sha256sum ${{ matrix.artifact }} | tee ${{ matrix.artifact }}.sha256
+          shasum -a 256 ${{ matrix.artifact }} | tee ${{ matrix.artifact }}.sha256
 
       - uses: actions/upload-artifact@v4
         with:
