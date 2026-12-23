@@ -2,7 +2,8 @@
 
 ## Reporting vulnerabilities
 
-Email security@wattlint.com. Do not open a public issue.
+Do not open a public issue. Use [Report a vulnerability](https://github.com/wattlint/watt-sampler/security/advisories/new) instead;
+only the maintainers can see the report.
 
 ## Supply chain
 
