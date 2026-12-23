@@ -575,6 +575,31 @@ fn compare_rejects_bad_arguments() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn warns_about_threads_that_share_one_cpu() {
+    let _guard = serial();
+    let threaded = env!("CARGO_BIN_EXE_watt-sampler");
+    let warned = |extra: &[&str], benchmark: &[&str]| {
+        let start = ["run", "--domains", "none", "--force", "--iterations", "1"];
+        let args = [&start[..], extra, &["--"], benchmark].concat();
+        stderr(&sampler(Path::new("/nonexistent"), &args)).contains("pinned to one CPU")
+    };
+    // watt-sampler has a second thread that polls while the inner benchmark runs.
+    let inner = [
+        "run",
+        "--domains",
+        "none",
+        "--iterations",
+        "1",
+        "--no-affinity",
+    ];
+    let benchmark = [&[threaded], &inner[..], &["--", "sleep", "0.4"]].concat();
+    assert!(warned(&[], &benchmark));
+    assert!(!warned(&["--no-affinity"], &benchmark));
+    assert!(!warned(&[], &["sleep", "0.4"]));
+}
+
 /// Counting needs a CPU and a kernel that allow it, so CI sets this only where they do.
 #[test]
 fn counts_instructions_where_supported() {

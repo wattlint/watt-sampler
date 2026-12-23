@@ -75,9 +75,9 @@ pub fn to_human(r: &CarbonResult) -> String {
     let mut out = format!(
         "\nWattLint Carbon\n\
          ───────────────\n\
-         Energy:       {:.1} J ({})\n\
+         Energy:       {} ({})\n\
          Electricity:  {} at {} gCO2eq/kWh\n",
-        r.energy_kwh * JOULES_PER_KWH,
+        crate::metrics::joules(r.energy_kwh * JOULES_PER_KWH),
         r.domains_measured.join(", "),
         grams(r.operational_gco2eq),
         r.grid_intensity_gco2eq_per_kwh,
