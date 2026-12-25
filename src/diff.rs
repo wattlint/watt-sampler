@@ -55,7 +55,7 @@ impl Delta {
             baseline,
             current,
             delta: current - baseline,
-            delta_pct: (baseline != 0.0).then(|| (current - baseline) / baseline * 100.0),
+            delta_pct: (baseline != 0.0).then_some((current - baseline) / baseline * 100.0),
             ci95_pct: stats::change_interval_pct(before, after),
             p_value: stats::p_value(before, after),
         })
