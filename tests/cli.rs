@@ -334,7 +334,14 @@ fn diff_detects_regressions_and_refuses_unlike_runs() {
     assert_eq!(out.status.code(), Some(1));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["regression"], true);
-    assert!((result["delta_pct"].as_f64().unwrap() - 100.0).abs() < 30.0);
+    // From the recorded energy, because `sleep` can take longer in one run than in the other.
+    let joules = |path: &str| {
+        let run: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        run["summary"]["median_total_joules"].as_f64().unwrap()
+    };
+    let expected = (joules(&worse) / joules(&base) - 1.0) * 100.0;
+    let got = result["delta_pct"].as_f64().unwrap();
+    assert!((got - expected).abs() < 0.01, "{got} {expected}");
 
     assert_eq!(diff(&worse, "200").status.code(), Some(0));
     assert_eq!(diff(&base, "10").status.code(), Some(0));
